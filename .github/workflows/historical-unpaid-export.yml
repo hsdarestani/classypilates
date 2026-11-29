@@ -1,0 +1,83 @@
+name: Historical unpaid booking read-only export
+on:
+  push:
+    branches: ['audit/historical-unpaid-20261129']
+    paths: ['.github/workflows/historical-unpaid-export.yml']
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install SSH utility
+        run: sudo apt-get install -y -qq sshpass >/dev/null
+      - name: Export encrypted historical snapshot
+        env:
+          HOST: ${{ secrets.HOST }}
+          PASS: ${{ secrets.PASS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$HOST" && test -n "$PASS"
+          export SSHPASS="$PASS"
+          cat > "$RUNNER_TEMP/export-cert.pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEIzCCAougAwIBAgIUDBusihhtIULnonMZIj3pDUQBCUYwDQYJKoZIhvcNAQEL
+          BQAwITEfMB0GA1UEAwwWQ2xhc3N5IHJlYWQtb25seSBhdWRpdDAeFw0yNjExMjkx
+          NjM2NTZaFw0yNjExMzAxNjM2NTZaMCExHzAdBgNVBAMMFkNsYXNzeSByZWFkLW9u
+          bHkgYXVkaXQwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQDE8mcTcTal
+          9y+H8vWRrXgA930K+JD0P5BDwNlWLkcF1BfDOZgMsPEEjACobXAMmBwA18POJKJo
+          Dgnn5A7n0nDkmMCTdzc9ZzjlQlWHJ8ZE+aOKbCNGTCEUxBZD43Wu2dxtYk9tbT99
+          n24kW7Z8NPtXoe40Ro/pGgjSqTZ9K+okVut6Kj/RFANvX/qHZJGmNEWGnnE7QUfc
+          VurVxb4g86VlBuJslYwnk+kKA3L/MmjAlt2sMh0XMxG1pMIrIBaqwT3j2thWXg6j
+          6zLEpPdqWIaERruMRmexDIC8E4heR+a6T7GbVtpNKpd9u9R/GWRWPvXOVmJPqXl0
+          UTXJlmlKFdHjITlWVmHeucCyVDGRKm8khjJOJ6xSmw5RBA+EntBORP8BHkzmVZRL
+          j1ttRaT5oWNzCBZhFN3t2x5M3kTo7x3Kip4ZRbsZ4PXKFOqajk+BKH4gslxqKMnO
+          kt6OrDN30TEOmikwFS9w1xMcwIkCIyRbbsvQqbpQ8FVQZI57ueiwaO8CAwEAAaNT
+          MFEwHQYDVR0OBBYEFACVp3RnS5l+xObzZvCWUEPiTGHiMB8GA1UdIwQYMBaAFACV
+          p3RnS5l+xObzZvCWUEPiTGHiMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEL
+          BQADggGBACp3PauBj8QEUWlCf9TCEYDkpzb7b1IVL4U/q42ktgBL3hT1/+T46UGx
+          etvK3VrK5a7ZOh5dNyt6rISlB6evfz7+fVKW9y3zxZgHs36r2OVuH28y5tqnMG+T
+          t3OW6eIiqdDY/rsrlPMaDRzri3BdbaGUdkebHrJbQxrcT91FRapNB16LBtgsNVki
+          IWIUv4+cYetKZuT+Op0mgv/7c2UZ6Zihp1MwQsYS0xEqL2ZHM8vnqCSwUagLUakd
+          sLOivNYrrgf4mTgjusPKw9ba0MB0fJ6NCiFVwdrCyPwqBLbJAb6/moDTY2q0ffn6
+          vufYMR035wfok1vznAwh3N4VnlaDB0CcnhVJG3qIZ3hL25aE9SYHzq6YNXNiFiB5
+          bMStbNeUC0m0C9h4pbvCniQC9H2nch7FVWEaC3Wba4oHRmaAlDhtNVKa3zNp2Ck7
+          wj7d+Jyc1tr4dYFBidn83r3Pt8eAy3Jy/tCRGqJA0LbxaVHAqqeOv9A8NHAHXImS
+          ioWkxK8Ldg==
+          -----END CERTIFICATE-----
+          CERT
+          trap 'rm -f "$RUNNER_TEMP/export.csv" "$RUNNER_TEMP/export.gz" "$RUNNER_TEMP/export.der"' EXIT
+          sshpass -e ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 root@"$HOST" 'bash -se' > "$RUNNER_TEMP/export.csv" 2>/dev/null <<'REMOTE'
+          set -euo pipefail
+          cd /opt/classypilates
+          docker compose exec -T db sh -lc 'psql -X -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+          BEGIN READ ONLY;
+          COPY (
+            WITH sweep AS (
+              SELECT COALESCE(
+                (SELECT last_started_at FROM classy_daily_jobs
+                 WHERE job_name='unpaid_booking_cleanup'
+                 AND date_trunc('second',last_started_at) = TIMESTAMPTZ '2026-11-29 08:59:07+00'),
+                TIMESTAMPTZ '2026-11-29 08:59:07+00') AS cutoff
+            )
+            SELECT b.reference,b.customer_name,b.email,
+                   b.created_at AT TIME ZONE 'Europe/Berlin' AS created_berlin,
+                   c.starts_at AT TIME ZONE 'Europe/Berlin' AS class_berlin,
+                   b.mindbody_synced_at AT TIME ZONE 'Europe/Berlin' AS synced_berlin,
+                   b.source,b.status,b.payment_status,b.payment_method,
+                   b.mindbody_sync_status,b.mindbody_visit_id,
+                   s.cutoff AT TIME ZONE 'Europe/Berlin' AS cutoff_berlin
+            FROM bookings b CROSS JOIN sweep s LEFT JOIN classes c ON c.id=b.class_id
+            WHERE b.source='website' AND b.payment_method='sumup'
+              AND b.status='cancelled' AND b.payment_status IN ('failed','cancelled')
+              AND b.mindbody_synced_at < s.cutoff
+            ORDER BY b.mindbody_synced_at,b.id
+          ) TO STDOUT WITH (FORMAT csv, HEADER true);
+          ROLLBACK;
+          SQL
+          REMOTE
+          gzip -c "$RUNNER_TEMP/export.csv" > "$RUNNER_TEMP/export.gz"
+          openssl cms -encrypt -binary -aes-256-cbc -in "$RUNNER_TEMP/export.gz" -outform DER -out "$RUNNER_TEMP/export.der" "$RUNNER_TEMP/export-cert.pem"
+          base64 -w 600 "$RUNNER_TEMP/export.der" | sed 's/^/CIPHER_CHUNK=/'
