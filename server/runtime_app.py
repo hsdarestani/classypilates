@@ -6,7 +6,7 @@ import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import joinedload
 
 import feedback_app as feedback
@@ -407,112 +407,167 @@ def _reconcile_mindbody_availability() -> int:
 
 
 PENDING_HOLD_TTL_SECONDS = max(900, int(os.getenv("MINDBODY_PENDING_HOLD_TTL_SECONDS", "1800")))
+_DAILY_HOLD_SCAN_SECONDS = 900  # local SQL only; provider sweep is limited to once per 24 hours
+_TERMINAL_UNPAID = {"FAILED", "EXPIRED", "CANCELLED", "CANCELED"}
+_daily_hold_worker_started = False
+_daily_hold_worker_guard = threading.Lock()
+
+
+def _claim_daily_hold_sweep() -> bool:
+    """Persist the claim across restarts and replicas before making provider calls."""
+    now = datetime.now(timezone.utc)
+    with core.engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS classy_daily_jobs (
+                job_name VARCHAR(80) PRIMARY KEY,
+                last_started_at TIMESTAMP WITH TIME ZONE NOT NULL
+            )
+        """))
+        return conn.execute(text("""
+            INSERT INTO classy_daily_jobs (job_name, last_started_at)
+            VALUES ('unpaid_booking_cleanup', :now)
+            ON CONFLICT (job_name) DO UPDATE SET last_started_at=excluded.last_started_at
+            WHERE classy_daily_jobs.last_started_at <= :cutoff
+            RETURNING job_name
+        """), {"now": now, "cutoff": now - timedelta(days=1)}).scalar() is not None
+
+
+def _verified_terminal_unpaid(checkout: dict, order, booking) -> bool:
+    """Fail closed for open/paid/unknown or mismatched checkouts."""
+    merchant = os.getenv("SUMUPMERCHANT", "").strip()
+    return bool(
+        merchant
+        and str(checkout.get("id", "")) == str(order.provider_payment_id)
+        and str(checkout.get("merchant_code", "")) == merchant
+        and str(checkout.get("currency", "")).upper() == "EUR"
+        and feedback._sumup_amount_cents(checkout) == order.amount_cents == booking.amount_cents
+        and str(checkout.get("status", "")).upper() in _TERMINAL_UNPAID
+        and all(
+            isinstance(tx, dict) and str(tx.get("status", "")).upper() in _TERMINAL_UNPAID
+            for tx in (checkout.get("transactions") or [])
+        )
+    )
+
+
+def _daily_unpaid_remote_visits(client, booking) -> list[dict]:
+    payload = client.get_class_visits(str(booking.klass.mindbody_class_id))
+    if not isinstance(payload, dict):
+        raise ValueError("roster_unverified")
+    container = payload.get("Class") or payload.get("class") or payload
+    if not isinstance(container, dict):
+        raise ValueError("roster_unverified")
+    if not any(isinstance(obj.get(k), list) for obj in (payload, container)
+               for k in ("Visits", "visits", "ClassVisits", "Items")):
+        raise ValueError("roster_unverified")
+    visit_id = str(booking.mindbody_visit_id or "")
+    client_id = str(booking.mindbody_client_id or "")
+    return [
+        v for v in mindbody_sync._extract_class_visits(payload)
+        if not mindbody_sync._visit_is_cancelled(v)
+        and (mindbody_sync._visit_id(v) == visit_id
+             or mindbody_sync._visit_client_id(v) == client_id)
+    ]
+
+
+def _cancel_verified_unpaid_booking(booking_id: int) -> bool:
+    """Only close a website reservation when every payment attempt is terminal unpaid."""
+    with core.SessionLocal() as db:
+        initial = db.get(core.Booking, booking_id)
+        if not initial:
+            return False
+        # Lock orders first, like the payment webhook, then the booking.
+        orders = list(db.scalars(select(core.PaymentOrder).where(
+            core.PaymentOrder.booking_reference == initial.reference
+        ).order_by(core.PaymentOrder.id).with_for_update()))
+        booking = db.scalar(select(core.Booking).where(
+            core.Booking.id == booking_id
+        ).with_for_update().execution_options(populate_existing=True))
+        if not booking or booking.source != "website" or booking.payment_method != "sumup":
+            return False
+        if not ((booking.status == "reserved" and booking.payment_status == "pending")
+                or (booking.status == "cancelled" and booking.payment_status in {"failed", "cancelled"}
+                    and booking.mindbody_sync_status == "cancel_failed")):
+            return False
+        current_ids = list(db.scalars(select(core.PaymentOrder.id).where(
+            core.PaymentOrder.booking_reference == booking.reference
+        ).order_by(core.PaymentOrder.id)))
+        if not orders or current_ids != [o.id for o in orders]:
+            return False
+        if any(o.provider != "sumup" or not o.provider_payment_id
+               or o.status not in {"pending", "failed", "cancelled"}
+               or o.credited or o.mindbody_sale_id
+               or o.email.casefold() != booking.email.casefold()
+               for o in orders):
+            return False
+        statuses = []
+        for order in orders:
+            checkout = feedback._sumup_request(f"/v0.1/checkouts/{order.provider_payment_id}")
+            if not _verified_terminal_unpaid(checkout, order, booking):
+                return False
+            statuses.append(str(checkout["status"]).upper())
+
+        if booking.klass.mindbody_class_id:
+            # Never remove an ambiguous visit or a service-backed/attended visit.
+            if not booking.mindbody_visit_id or not booking.mindbody_client_id:
+                return False
+            client = mindbody_sync.WriteClient.from_env()
+            visits = _daily_unpaid_remote_visits(client, booking)
+            if visits:
+                if len(visits) != 1:
+                    return False
+                visit = visits[0]
+                vid = str(booking.mindbody_visit_id)
+                cid = str(booking.mindbody_client_id)
+                if (not vid.isdigit() or mindbody_sync._visit_id(visit) != vid
+                        or mindbody_sync._visit_client_id(visit) != cid):
+                    return False
+                name, service_id = mindbody_sync._visit_service_identity(visit)
+                if service_id not in {"", "0"} or (name and not name.casefold().startswith(("unpaid", "unverrechn"))):
+                    return False
+                if any(visit.get(k) for k in ("SignedIn", "IsSignedIn", "Attended", "IsAttended")):
+                    return False
+                client._write("class/removeclientfromclass", {
+                    "ClassId": int(booking.klass.mindbody_class_id),
+                    "ClientId": cid, "VisitId": int(vid), "LateCancel": False,
+                })
+                if _daily_unpaid_remote_visits(client, booking):
+                    raise ValueError("cancellation_unconfirmed")
+
+        booking.status = "cancelled"
+        booking.payment_status = "failed" if all(s == "FAILED" for s in statuses) else "cancelled"
+        booking.mindbody_sync_status = "cancelled"
+        booking.mindbody_sync_error = ""
+        booking.mindbody_synced_at = datetime.now(timezone.utc)
+        for order, status in zip(orders, statuses):
+            order.status = "failed" if status == "FAILED" else "cancelled"
+        db.commit()
+        return True
 
 
 def _cleanup_stale_booking_holds() -> int:
-    """Release Mindbody holds for abandoned SumUp bookings after verifying payment."""
+    """Independent once-per-24h sweep; no broad Mindbody polling or checkout deletion."""
+    if not _claim_daily_hold_sweep():
+        return 0
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=PENDING_HOLD_TTL_SECONDS)
-    released = 0
-
     with core.SessionLocal() as db:
-        stale_ids = list(db.scalars(
-            select(core.Booking.id).where(
-                core.Booking.source == "website",
-                core.Booking.status == "reserved",
-                core.Booking.payment_status == "pending",
-                core.Booking.payment_method == "sumup",
-                core.Booking.created_at < cutoff,
-            ).limit(100)
-        ))
-
+        stale_ids = list(db.scalars(select(core.Booking.id).where(
+            core.Booking.source == "website",
+            core.Booking.payment_method == "sumup",
+            core.Booking.created_at < cutoff,
+            ((core.Booking.status == "reserved") & (core.Booking.payment_status == "pending"))
+            | ((core.Booking.status == "cancelled")
+               & core.Booking.payment_status.in_(["failed", "cancelled"])
+               & (core.Booking.mindbody_sync_status == "cancel_failed")),
+        ).order_by(core.Booking.id)))
+    released = errors = 0
     for booking_id in stale_ids:
-        should_cancel = False
-        with core.SessionLocal() as db:
-            booking = db.get(core.Booking, booking_id)
-            if not booking or booking.status != "reserved" or booking.payment_status != "pending":
-                continue
-            order = db.scalar(
-                select(core.PaymentOrder)
-                .where(core.PaymentOrder.booking_reference == booking.reference)
-                .order_by(core.PaymentOrder.created_at.desc())
-                .limit(1)
-            )
-            if order and order.status == "paid":
-                continue
-            if order and order.provider_payment_id:
-                try:
-                    checkout = feedback._sumup_request(f"/v0.1/checkouts/{order.provider_payment_id}")
-                    synced = feedback._sync_sumup_order(checkout, db, None)
-                    if synced and synced.status == "paid":
-                        continue
-                    if synced and synced.status in {"failed", "cancelled"}:
-                        should_cancel = True
-                    elif synced and synced.status == "pending":
-                        # Never release a Mindbody seat while a SumUp checkout can
-                        # still become paid. Deactivate the checkout first; only a
-                        # successful provider-side deactivation makes the hold safe
-                        # to release.
-                        try:
-                            feedback._sumup_request(
-                                f"/v0.1/checkouts/{order.provider_payment_id}",
-                                method="DELETE",
-                            )
-                            order.status = "cancelled"
-                            db.commit()
-                            should_cancel = True
-                        except Exception:
-                            # Payment may have raced the deactivation. Re-read the
-                            # provider state and keep the seat unless cancellation is
-                            # certain.
-                            try:
-                                latest = feedback._sumup_request(f"/v0.1/checkouts/{order.provider_payment_id}")
-                                latest_order = feedback._sync_sumup_order(latest, db, None)
-                                if latest_order and latest_order.status == "paid":
-                                    continue
-                                if latest_order and latest_order.status in {"failed", "cancelled"}:
-                                    should_cancel = True
-                                else:
-                                    continue
-                            except Exception:
-                                continue
-                except Exception:
-                    # Never release a hold when payment state cannot be verified.
-                    continue
-            else:
-                should_cancel = True
-
-        if not should_cancel:
-            continue
-
-        # Remove the provider hold first. Never mark the local booking cancelled
-        # unless Mindbody confirmed the reservation is gone.
         try:
-            mindbody_sync.cancel_local_booking_strict(booking_id)
+            released += int(_cancel_verified_unpaid_booking(booking_id))
         except Exception as exc:
-            print(
-                f"Stale booking hold release failed: booking_id={booking_id} "
-                f"{type(exc).__name__}: {str(exc)[:240]}",
-                flush=True,
-            )
-            continue
-        with core.SessionLocal() as db:
-            booking = db.get(core.Booking, booking_id)
-            if not booking or booking.payment_status == "paid":
-                continue
-            booking.status = "cancelled"
-            booking.payment_status = "cancelled"
-            if booking.mindbody_sync_status != "cancelled":
-                booking.mindbody_sync_status = "cancel_failed"
-            order = db.scalar(
-                select(core.PaymentOrder)
-                .where(core.PaymentOrder.booking_reference == booking.reference)
-                .order_by(core.PaymentOrder.created_at.desc())
-                .limit(1)
-            )
-            if order and order.status != "paid":
-                order.status = "cancelled"
-            db.commit()
-            released += 1
+            errors += 1
+            print(f"Daily unpaid booking cleanup deferred: {type(exc).__name__}", flush=True)
+    print(f"Daily unpaid booking cleanup: checked={len(stale_ids)} cancelled={released} "
+          f"deferred={len(stale_ids)-released-errors} errors={errors}", flush=True)
     return released
 
 
@@ -520,30 +575,33 @@ _retry_pending_before_hold_cleanup = mindbody_sync.retry_pending
 
 
 def _retry_pending_with_hold_cleanup() -> int:
+    # Keep legacy retry composition; daily unpaid cleanup has its own worker.
     retried = _retry_pending_before_hold_cleanup()
-    released = _cleanup_stale_booking_holds()
-    if released:
-        print(f"Released {released} abandoned SumUp booking hold(s)", flush=True)
     return retried
 
 
-# The three minute mirror loop calls retry_pending() directly, not
-# sync_from_mindbody(). Hook cleanup into that hot path so abandoned holds are
-# actually released instead of remaining in Mindbody indefinitely.
 mindbody_sync.retry_pending = _retry_pending_with_hold_cleanup
+
+
+def _daily_hold_cleanup_loop() -> None:
+    time.sleep(30)
+    while True:
+        try:
+            _cleanup_stale_booking_holds()
+        except Exception as exc:
+            print(f"Daily unpaid booking cleanup unavailable: {type(exc).__name__}", flush=True)
+        time.sleep(_DAILY_HOLD_SCAN_SECONDS)
 
 
 @core.app.on_event("startup")
 def _cleanup_abandoned_booking_holds_on_startup() -> None:
-    try:
-        released = _cleanup_stale_booking_holds()
-        if released:
-            print(f"Startup released {released} abandoned SumUp booking hold(s)", flush=True)
-    except Exception as exc:
-        print(
-            f"Startup booking hold cleanup deferred: {type(exc).__name__}: {str(exc)[:240]}",
-            flush=True,
-        )
+    global _daily_hold_worker_started
+    with _daily_hold_worker_guard:
+        if _daily_hold_worker_started:
+            return
+        _daily_hold_worker_started = True
+        threading.Thread(target=_daily_hold_cleanup_loop, name="daily-unpaid-booking-cleanup",
+                         daemon=True).start()
 
 
 def _sync_from_mindbody_hardened() -> dict[str, int]:
@@ -556,7 +614,6 @@ def _sync_from_mindbody_hardened() -> dict[str, int]:
         counts = mindbody_sync.sync_staff_and_assignments()
         if thread_name == "mindbody-mirror":
             counts["remote_website_cancelled"] = _reconcile_remote_website_cancellations()
-            counts["stale_booking_holds_released"] = _cleanup_stale_booking_holds()
         return counts
 
     # Explicit/full roster jobs still mirror individual Mindbody visits and then
