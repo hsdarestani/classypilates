@@ -43,6 +43,9 @@ jobs:
           ElementTree.parse(public / "sitemap.xml")
           PY
 
+      - name: Daily unpaid booking cleanup regression guard
+        run: python server/daily_unpaid_cleanup_guard.py
+
       - name: Mindbody API low-call regression guard
         run: python server/mindbody_api_budget_guard.py
 
