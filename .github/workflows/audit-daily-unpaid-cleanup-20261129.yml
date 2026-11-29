@@ -1,0 +1,66 @@
+name: Daily unpaid cleanup aggregate audit
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/audit-daily-unpaid-cleanup-20261129.yml"]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Install SSH utility
+        run: sudo apt-get install -y -qq sshpass >/dev/null
+      - name: Read aggregate cleanup counts only
+        env:
+          HOST: ${{ secrets.HOST }}
+          PASS: ${{ secrets.PASS }}
+        run: |
+          set -euo pipefail
+          export SSHPASS="$PASS"
+          sshpass -e ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 root@"$HOST" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/classypilates
+          echo "=== DAILY WORKER AGGREGATE LOGS ==="
+          docker compose logs --no-color --since 24h api 2>/dev/null | grep -oE 'Daily unpaid booking cleanup: checked=[0-9]+ cancelled=[0-9]+ deferred=[0-9]+ errors=[0-9]+' | tail -10 || true
+          echo "=== DATABASE AGGREGATES ==="
+          docker compose exec -T db sh -lc 'psql -X -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+          BEGIN READ ONLY;
+          SELECT 'job_table_present='||(to_regclass('public.classy_daily_jobs') IS NOT NULL);
+          SELECT 'last_started_berlin='||coalesce(to_char(max(last_started_at) AT TIME ZONE 'Europe/Berlin','YYYY-MM-DD HH24:MI:SS'),'none') FROM classy_daily_jobs WHERE job_name='unpaid_booking_cleanup';
+          WITH sweep AS (
+            SELECT max(last_started_at) AS started FROM classy_daily_jobs WHERE job_name='unpaid_booking_cleanup'
+          ), matched AS (
+            SELECT b.created_at,c.starts_at,b.mindbody_synced_at,b.payment_status
+              FROM bookings b JOIN classes c ON c.id=b.class_id CROSS JOIN sweep
+             WHERE b.source='website' AND b.payment_method='sumup'
+               AND b.status='cancelled' AND b.payment_status IN ('failed','cancelled')
+               AND b.mindbody_sync_status='cancelled'
+               AND b.mindbody_synced_at >= sweep.started
+               AND b.created_at < sweep.started - interval '30 minutes'
+          )
+          SELECT 'cancelled_since_sweep='||count(*)||
+            ' | created_before_today='||count(*) FILTER(WHERE (created_at AT TIME ZONE 'Europe/Berlin')::date < (now() AT TIME ZONE 'Europe/Berlin')::date)||
+            ' | created_today='||count(*) FILTER(WHERE (created_at AT TIME ZONE 'Europe/Berlin')::date = (now() AT TIME ZONE 'Europe/Berlin')::date)||
+            ' | classes_before_today='||count(*) FILTER(WHERE (starts_at AT TIME ZONE 'Europe/Berlin')::date < (now() AT TIME ZONE 'Europe/Berlin')::date)
+          FROM matched;
+          WITH sweep AS (SELECT max(last_started_at) AS started FROM classy_daily_jobs WHERE job_name='unpaid_booking_cleanup')
+          SELECT 'created_day='||to_char(b.created_at AT TIME ZONE 'Europe/Berlin','YYYY-MM-DD')||' count='||count(*)
+            FROM bookings b CROSS JOIN sweep
+           WHERE b.source='website' AND b.payment_method='sumup'
+             AND b.status='cancelled' AND b.payment_status IN ('failed','cancelled')
+             AND b.mindbody_sync_status='cancelled' AND b.mindbody_synced_at >= sweep.started
+             AND b.created_at < sweep.started - interval '30 minutes'
+           GROUP BY 1 ORDER BY 1;
+          SELECT 'remaining_stale_pending='||count(*)||
+            ' | created_before_today='||count(*) FILTER(WHERE (created_at AT TIME ZONE 'Europe/Berlin')::date < (now() AT TIME ZONE 'Europe/Berlin')::date)
+            FROM bookings WHERE source='website' AND payment_method='sumup'
+             AND status='reserved' AND payment_status='pending' AND created_at<now()-interval '30 minutes';
+          SELECT 'historical_unpaid_cancelled_before_sweep='||count(*)
+            FROM bookings b CROSS JOIN (SELECT max(last_started_at) started FROM classy_daily_jobs WHERE job_name='unpaid_booking_cleanup') s
+           WHERE b.source='website' AND b.payment_method='sumup' AND b.status='cancelled'
+             AND b.payment_status IN ('failed','cancelled') AND b.mindbody_synced_at<s.started;
+          ROLLBACK;
+          SQL
+          REMOTE
