@@ -52,7 +52,7 @@ jobs:
              AND b.status='cancelled' AND b.payment_status IN ('failed','cancelled')
              AND b.mindbody_sync_status='cancelled' AND b.mindbody_synced_at >= sweep.started
              AND b.created_at < sweep.started - interval '30 minutes'
-           GROUP BY 1 ORDER BY 1;
+           GROUP BY to_char(b.created_at AT TIME ZONE 'Europe/Berlin','YYYY-MM-DD') ORDER BY 1;
           SELECT 'remaining_stale_pending='||count(*)||
             ' | created_before_today='||count(*) FILTER(WHERE (created_at AT TIME ZONE 'Europe/Berlin')::date < (now() AT TIME ZONE 'Europe/Berlin')::date)
             FROM bookings WHERE source='website' AND payment_method='sumup'
