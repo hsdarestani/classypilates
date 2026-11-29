@@ -1,0 +1,91 @@
+name: Scoped read-only checkout verification
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/checkout-verification-20261129.yml"]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Install SSH utility
+        run: sudo apt-get install -y -qq sshpass >/dev/null
+      - name: Verify selected checkouts via provider GET only
+        env:
+          HOST: ${{ secrets.HOST }}
+          PASS: ${{ secrets.PASS }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$PASS"
+          export SSHPASS="$PASS"
+          umask 077
+          cat > "$RUNNER_TEMP/audit-pub.pem" <<'PUB'
+          -----BEGIN PUBLIC KEY-----
+          MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAiLWEqSZ93+cFqoXqmo1o
+          RxSUb8j9muprKhjMlV6mG0VM85wvjWylcIuNsZJ+xPH9tH/DLBUnNasHGKvlpXFY
+          fkhb28C3SgRRCHWowVCU6MvxTRWmbKVuhJuERMMiHgsJqt4oq6eH9La3qBWTHUOh
+          Jzocxgr3sI3SJVc2WZ6weM4mik/ZV3JxLrCbbE1Un1sNwYwHEl40fd0nMKQbcQj7
+          p1ud6CCmz5UDxeqJ5A5jhQpm1//YYeiVf+LtIrgN59t9IqDnK18X6i3bOE+jpz5E
+          S4ngXcpCTum3702loib0SY5/7hp9ybSrt3xDSeni+cf3bTYdNuRjM/5iOG+aa5Dh
+          4ORynXuCqhgwxM0+JTBUNeBL6M42pwNoBm4Ci9vqbVdWUJehdOJ4EyX9vVAvVxMt
+          89mc9JAsa9pcCw/7jUvAU+y0BAOgRAxcxkrhYVXo9V1rhSORkCfzEMgX2kQDHKrt
+          m/ActNrulONU0v2G6vA+SXRNueEVQF9CacsyfdEFqN3sqahcYUXIFGU1xCzQZxiX
+          cnQVOIctgr16wJvOb+IMdbG8ShPMaUo7RAHP5WxfmfEwGgvcb0GE+DVrBzpXLAiE
+          7PQR1qbu6OxF9yb/vhWwteHymbyjWKNnmB64xRnvs1O7g1v+ZGyzkuIZb5U717Pf
+          od+cH/jneLP9EDS1rY9qd/cCAwEAAQ==
+          -----END PUBLIC KEY-----
+          PUB
+          sshpass -e ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 root@"$HOST" 'cd /opt/classypilates && docker compose exec -T api python -' > "$RUNNER_TEMP/audit-plain" 2>/dev/null <<'PY'
+          import os, json, hashlib
+          from decimal import Decimal
+          from urllib.request import Request, urlopen
+          from urllib.parse import quote
+          from urllib.error import HTTPError
+          from sqlalchemy import create_engine, text
+          targets = {
+              "affc32a8723d241e11073443d101657278f96572bbb76edcb40b541e5b124e98": "A",
+              "6b9977a1ba2ca248b78cfe208b781d015fdfa7899e32e4ff3aaf11f86bf8f2e3": "B",
+          }
+          salt = "c5aa5e8e3f0f2d9bd9d65fe9089c517e"
+          out = {}
+          engine = create_engine(os.environ["DATABASE_URL"])
+          with engine.connect() as conn:
+              conn.execute(text("SET TRANSACTION READ ONLY"))
+              rows = conn.execute(text("""
+                  SELECT o.reference, o.provider_payment_id, o.status AS local_status,
+                         o.amount_cents, b.status AS booking_status,
+                         b.payment_status, b.mindbody_sync_status
+                    FROM payment_orders o
+                    LEFT JOIN bookings b ON b.reference=o.booking_reference
+                   WHERE o.provider='sumup' AND o.amount_cents=2800
+                     AND o.created_at >= '2026-11-28' AND o.created_at < '2026-12-01'
+              """)).mappings().all()
+              for r in rows:
+                  label = targets.get(hashlib.sha256((salt+r["reference"]).encode()).hexdigest())
+                  if not label:
+                      continue
+                  item = {"local":r["local_status"],"booking":r["booking_status"],"payment":r["payment_status"],"mb":r["mindbody_sync_status"]}
+                  out[label] = item
+                  if not r["provider_payment_id"]:
+                      item["remote"]="NO_CHECKOUT_ID"
+                      continue
+                  try:
+                      req = Request("https://api.sumup.com/v0.1/checkouts/"+quote(r["provider_payment_id"],safe=""), headers={"Authorization":"Bearer "+os.environ["SUMUPAPIKEY"]}, method="GET")
+                      with urlopen(req,timeout=15) as res:
+                          c=json.load(res)
+                      item["remote"]=str(c.get("status","UNKNOWN"))[:24]
+                      item["match"]=bool(c.get("id")==r["provider_payment_id"] and c.get("merchant_code")==os.environ["SUMUPMERCHANT"] and c.get("currency")=="EUR" and Decimal(str(c.get("amount")))*100==r["amount_cents"])
+                      item["tx"]=len(c.get("transactions") or [])
+                  except HTTPError as e:
+                      item["remote"]="HTTP_"+str(e.code)
+                  except Exception as e:
+                      item["remote"]="ERROR_"+type(e).__name__[:20]
+          print(json.dumps(out,separators=(",",":")))
+          PY
+          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/audit-pub.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$RUNNER_TEMP/audit-plain" -out "$RUNNER_TEMP/audit-cipher"
+          printf 'ENCRYPTED_RESULT='
+          base64 -w0 "$RUNNER_TEMP/audit-cipher"
+          printf '\n'
+          rm -f "$RUNNER_TEMP/audit-plain" "$RUNNER_TEMP/audit-cipher"
