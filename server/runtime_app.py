@@ -764,6 +764,25 @@ def mindbody_api_usage(user: core.User = Depends(core.require("bookings.view")))
     return mindbody_usage.snapshot()
 
 
+@app.on_event("startup")
+def start_mindbody_usage_history():
+    mindbody_usage.start_history()
+
+
+@app.on_event("shutdown")
+def stop_mindbody_usage_history():
+    mindbody_usage.stop_history()
+
+
+@app.get("/api/staff/mindbody/usage-history")
+def mindbody_usage_history(days: int = 7, start: str | None = None, end: str | None = None,
+                           user: core.User = Depends(core.require("finance.view"))):
+    try:
+        return mindbody_usage.history(days, start, end)
+    except (ValueError, OverflowError):
+        raise HTTPException(400, "Invalid reporting period")
+
+
 
 # A Mindbody seat sync is not proof of payment. Finance staff may explicitly
 # verify one already-booked visit with one scoped GetClassVisits read. We never
