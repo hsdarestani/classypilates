@@ -85,7 +85,7 @@
     }
     $('#view').innerHTML=filters+body;
     const run=q=>mindbodyUsage(q).catch(e=>{if(state.view==='mindbodyusage')toast(e.message)});
-    $('[data-usage-days]').forEach(b=>b.onclick=()=>run('days='+b.dataset.usageDays));
+    $$('[data-usage-days]').forEach(b=>b.onclick=()=>run('days='+b.dataset.usageDays));
     $('#usageRefresh').onclick=()=>run(query);
     $('#usageApply').onclick=()=>{const a=$('#usageFrom').value,b=$('#usageTo').value;if(!a||!b||a>b)return toast('Choose a valid date range');run(new URLSearchParams({start:a,end:b}).toString())};
     $('#usageExport').onclick=()=>{
