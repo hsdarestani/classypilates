@@ -1,7 +1,7 @@
 (()=>{
   const $=(s,c=document)=>c.querySelector(s), $$=(s,c=document)=>[...c.querySelectorAll(s)];
   const state={token:localStorage.getItem('cpStaffToken')||'',user:null,view:'dashboard',roles:[],permissions:[]};
-  const titles={dashboard:['OPERATIONS','Overview'],bookings:['CUSTOMERS','Bookings'],customers:['CRM','Customers'],classes:['SCHEDULE','Classes & schedule'],coaches:['TEAM','Coaches'],finance:['REVENUE','Finance'],shoporders:['REVENUE','Shop Orders'],roles:['ACCESS CONTROL','Roles & access'],uploads:['IMPORT','Upload schedule'],procenter:['PREMIUM MODULES','Pro Center'],profile:['COACH PROFILE','My profile']};
+  const titles={dashboard:['OPERATIONS','Overview'],bookings:['CUSTOMERS','Bookings'],customers:['CRM','Customers'],classes:['SCHEDULE','Classes & schedule'],coaches:['TEAM','Coaches'],finance:['REVENUE','Finance'],shoporders:['REVENUE','Shop Orders'],mindbodyusage:['OPERATIONS','Mindbody API Monitoring'],roles:['ACCESS CONTROL','Roles & access'],uploads:['IMPORT','Upload schedule'],procenter:['PREMIUM MODULES','Pro Center'],profile:['COACH PROFILE','My profile']};
   const studios=[['bhf1','Bahnhofsviertel · 1st Floor'],['ladies','Bahnhofsviertel · Ladies · 2nd Floor'],['sachsen','Sachsenhausen'],['bornheim','Bornheim'],['mid','Mid'],['oval','Oval']];
   const studioOptions=studios.map(x=>`<option value="${x[0]}">${x[1]}</option>`).join('');
   const toast=t=>{const el=$('#toast');el.textContent=t;el.classList.add('show');setTimeout(()=>el.classList.remove('show'),2600)};
@@ -64,7 +64,36 @@
   }
   async function switchView(view){state.view=view;$$('#nav button').forEach(b=>b.classList.toggle('active',b.dataset.view===view));$('.sidebar').classList.remove('open');const isCoach=state.user?.portal==='/coach';let [ey,title]=titles[view]||['',''];if(isCoach){const coachTitles={dashboard:['COACH SPACE','Today'],bookings:['ATTENDEES','My attendees'],classes:['SCHEDULE','My schedule'],profile:['PROFILE','My profile']};if(coachTitles[view])[ey,title]=coachTitles[view]}$('#pageEyebrow').textContent=ey;$('#pageTitle').textContent=title;$('#view').innerHTML='<div class="panel"><div class="empty">Loading…</div></div>';try{await render(view)}catch(e){$('#view').innerHTML=`<div class="panel"><div class="empty">${esc(e.message)}</div></div>`}}
   function updateSideAvatar(){const el=$('#sideAvatar'),coach=state.user?.coach;if(coach?.photo_url){el.classList.add('has-photo');el.innerHTML=`<img src="${esc(coach.photo_url)}" alt="${esc(coach.display_name)}">`}else{el.classList.remove('has-photo');el.textContent=(state.user?.first_name?.[0]||state.user?.email?.[0]||'C').toUpperCase()}}
-  async function render(v){if(v==='dashboard')return dashboard();if(v==='bookings')return bookings();if(v==='customers')return customers();if(v==='classes')return classes();if(v==='coaches')return coachManager();if(v==='finance')return finance();if(v==='shoporders')return shopOrders();if(v==='roles')return roles();if(v==='uploads')return uploads();if(v==='profile')return profile();return procenter()}
+  async function render(v){if(v==='dashboard')return dashboard();if(v==='bookings')return bookings();if(v==='customers')return customers();if(v==='classes')return classes();if(v==='coaches')return coachManager();if(v==='finance')return finance();if(v==='mindbodyusage')return mindbodyUsage();if(v==='shoporders')return shopOrders();if(v==='roles')return roles();if(v==='uploads')return uploads();if(v==='profile')return profile();return procenter()}
+
+  async function mindbodyUsage(query='days=7'){
+    if(!has('finance.view'))return;
+    const d=await api('/api/staff/mindbody/usage-history?'+query);
+    if(state.view!=='mindbodyusage')return;
+    const num=n=>Number(n||0).toLocaleString(locale());
+    const usd=n=>new Intl.NumberFormat(locale(),{style:'currency',currency:'USD'}).format(Number(n)||0);
+    const q=new URLSearchParams(query);
+    const filters='<div class="panel"><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">'+[1,7,30,90].map(n=>'<button class="secondary" data-usage-days="'+n+'" aria-pressed="'+(q.get('days')===String(n))+'">'+(n===1?'24 hours':n+' days')+'</button>').join('')+'<label>From (Berlin)<input type="date" id="usageFrom" value="'+esc(q.get('start')||'')+'"></label><label>Through (Berlin)<input type="date" id="usageTo" value="'+esc(q.get('end')||'')+'"></label><button class="secondary" id="usageApply">Apply</button><button class="secondary" id="usageRefresh">Refresh</button><button class="secondary" id="usageExport" '+(!d.available?'disabled':'')+'>CSV / Excel</button></div></div>';
+    const metric=(label,value,detail)=>'<article class="metric"><span>'+esc(label)+'</span><b>'+esc(value)+'</b><small>'+esc(detail)+'</small></article>';
+    let body='<div class="panel"><p>Monitoring is not available yet. No requests to Mindbody are made by this report.</p></div>';
+    if(d.available){
+      const warning=d.partial_history||d.storage_error||d.dropped_this_process||d.pending?'Some data may be incomplete or pending. ':'';
+      const max=Math.max(1,...d.by_day.map(x=>x.calls));
+      const daily=d.by_day.map(x=>'<div style="display:grid;grid-template-columns:100px 1fr 70px;gap:10px;align-items:center;margin:8px 0"><small>'+esc(x.date)+'</small><div style="height:8px;background:#ddd;border-radius:4px;overflow:hidden"><div style="height:100%;background:#666;width:'+Math.round(x.calls/max*100)+'%"></div></div><b style="text-align:right">'+num(x.calls)+'</b></div>').join('');
+      const rows=d.details.map(x=>'<tr><td>'+esc(x.method+' '+x.endpoint)+'</td><td>'+esc(x.source)+'</td><td>'+esc(x.outcome)+'</td><td>'+(x.retry?'Yes':'No')+'</td><td>'+num(x.calls)+'</td><td>'+usd(x.calls*d.rate_usd)+'</td></tr>').join('');
+      body='<div class="metrics">'+metric('API ATTEMPTS',num(d.total),'Persisted local attempts')+metric('ESTIMATED COST',usd(d.estimated_usd),'Illustrative $0.002 / attempt')+metric('FAILED',num(d.failed),'HTTP / transport / decode errors')+metric('RETRIES',num(d.retries),'Explicit transport retries')+'</div><div class="panel"><p>'+esc(warning)+'Collection started '+esc(dt(d.started_at))+'. Window: '+esc(dt(d.from_utc))+' – '+esc(dt(d.to_utc))+'. Pending: '+num(d.pending)+'. Dropped in current process: '+num(d.dropped_this_process)+'. Only instrumented Classy requests; not a Mindbody invoice. Abrupt termination can lose unflushed data.</p></div><div class="panel"><h3>Daily attempts · Europe/Berlin</h3>'+(daily||'<p>No recorded calls for this period.</p>')+'</div><div class="panel"><h3>Endpoint & origin breakdown</h3><div style="overflow:auto"><table><thead><tr><th>Endpoint</th><th>Origin</th><th>Outcome</th><th>Retry</th><th>Calls</th><th>Est. USD</th></tr></thead><tbody>'+rows+'</tbody></table></div></div>';
+    }
+    $('#view').innerHTML=filters+body;
+    const run=q=>mindbodyUsage(q).catch(e=>{if(state.view==='mindbodyusage')toast(e.message)});
+    $('[data-usage-days]').forEach(b=>b.onclick=()=>run('days='+b.dataset.usageDays));
+    $('#usageRefresh').onclick=()=>run(query);
+    $('#usageApply').onclick=()=>{const a=$('#usageFrom').value,b=$('#usageTo').value;if(!a||!b||a>b)return toast('Choose a valid date range');run(new URLSearchParams({start:a,end:b}).toString())};
+    $('#usageExport').onclick=()=>{
+      if(!d.available)return;
+      const csv=[['Method','Endpoint','Origin','Outcome','Retry','Calls','Estimated USD'],...d.details.map(x=>[x.method,x.endpoint,x.source,x.outcome,x.retry?'yes':'no',x.calls,(x.calls*d.rate_usd).toFixed(3)])].map(row=>row.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(',')).join('\r\n');
+      const url=URL.createObjectURL(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='mindbody-api-usage.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    };
+  }
 
   async function dashboard(){
     const d=await api('/api/staff/dashboard');
