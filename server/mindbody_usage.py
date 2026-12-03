@@ -166,6 +166,8 @@ def _writer():
             if not pending:
                 try:
                     pending[_QUEUE.get(timeout=2)] += 1
+                    # Coalesce bursts off the request path; shutdown wakes the delay.
+                    _STOP.wait(0.5)
                 except Empty:
                     pass
                 for _ in range(999):
