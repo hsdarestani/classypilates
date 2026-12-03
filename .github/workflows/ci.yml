@@ -52,6 +52,9 @@ jobs:
       - name: Mindbody usage persistence regression guard
         run: python server/mindbody_usage_history_guard.py
 
+      - name: Mindbody report UI interaction guard
+        run: node tests/mindbody-usage-ui.cjs
+
       - name: Mindbody availability regression guard
         env:
           DATABASE_URL: sqlite:////tmp/classy-availability-guard.db
