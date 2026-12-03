@@ -1,0 +1,79 @@
+name: Mindbody API usage - last 24h
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: classy-mindbody-usage-audit
+  cancel-in-progress: false
+jobs:
+  usage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install SSH utility
+        run: sudo apt-get install -y -qq sshpass >/dev/null
+      - name: Read live aggregate counters only
+        env:
+          HOST: ${{ secrets.HOST }}
+          PASS: ${{ secrets.PASS }}
+        run: |
+          set -euo pipefail
+          export SSHPASS="$PASS"
+          sshpass -e ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 root@"$HOST" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/classypilates
+          docker compose exec -T api python - <<'PY'
+          import os, json, time, urllib.request, datetime, decimal
+          import jwt
+          from sqlalchemy import create_engine, text
+
+          # Operator-only diagnostic, executed within the existing trusted API container.
+          # Do not import main/runtime_app (would run application initialization).
+          # Select an existing active user with the exact required permission, read-only.
+          engine = create_engine(os.environ["DATABASE_URL"])
+          with engine.connect() as conn:
+              conn.execute(text("SET TRANSACTION READ ONLY"))
+              rows = conn.execute(text("""
+                SELECT u.id, r.permissions_json
+                FROM users u JOIN user_roles ur ON ur.user_id=u.id
+                JOIN roles r ON r.id=ur.role_id
+                WHERE u.is_active=true
+                ORDER BY u.id
+              """))
+              principal = next((uid for uid, raw in rows
+                                if set(json.loads(raw or "[]")) & {"bookings.view", "*"}), None)
+          if principal is None:
+              raise SystemExit("No active authorized staff principal; audit stopped.")
+          key = os.environ.get("JWT_SECRET")
+          if not key:
+              raise SystemExit("Configured local signing key missing; audit stopped.")
+          now = int(time.time())
+          token = jwt.encode({"sub": str(principal), "iat": now, "exp": now+30},
+                             key, algorithm="HS256")
+          request = urllib.request.Request(
+              "http://127.0.0.1:8000/api/staff/mindbody/api-usage",
+              headers={"Authorization": "Bearer " + token})
+          try:
+              with urllib.request.urlopen(request, timeout=10) as response:
+                  data = json.load(response)
+          except Exception as exc:
+              raise SystemExit("Local authenticated counter unavailable: " + type(exc).__name__)
+          if data.get("scope") != "this_server_process_only":
+              raise SystemExit("Unexpected counter scope; audit stopped.")
+          total = int(data["total"])
+          endpoints = data["by_endpoint"]
+          if total != sum(int(item["calls"]) for item in endpoints):
+              raise SystemExit("Counter totals do not reconcile.")
+          print("Observed UTC:", datetime.datetime.now(datetime.timezone.utc).isoformat())
+          print("Scope:", data["scope"], "| Window:", data["window"])
+          print("API calls observed:", total)
+          for item in endpoints:
+              print(item["method"], item["endpoint"], int(item["calls"]))
+          print("30-day extrapolation (not measured):", total*30)
+          print("Illustrative USD at $0.002/call:", decimal.Decimal(total*30)*decimal.Decimal("0.002"))
+          print("WARNING: Process-local hourly buckets, reset on restart; excludes other processes/apps. Not a provider billing total.")
+          PY
+          echo "=== API container start time (UTC) ==="
+          docker inspect --format '{{.State.StartedAt}}' "$(docker compose ps -q api)"
+          REMOTE
