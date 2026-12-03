@@ -24,6 +24,7 @@ services:
       JWT_SECRET: ${JWT_SECRET}
       JWT_TTL_HOURS: ${JWT_TTL_HOURS:-24}
       UPLOAD_DIR: /data/uploads
+      MINDBODY_USAGE_DB: /data/mindbody-metrics/usage.sqlite3
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
@@ -50,6 +51,7 @@ services:
       MINDBODY_WEBHOOK_SUBSCRIPTION_ID: ${MINDBODY_WEBHOOK_SUBSCRIPTION_ID:-}
     volumes:
       - classy_uploads:/data/uploads
+      - classy_mindbody_metrics:/data/mindbody-metrics
       - /var/backups/classypilates:/data/backups
     depends_on:
       db:
@@ -58,3 +60,4 @@ services:
 volumes:
   classy_postgres:
   classy_uploads:
+  classy_mindbody_metrics:

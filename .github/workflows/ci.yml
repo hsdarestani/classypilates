@@ -49,6 +49,9 @@ jobs:
       - name: Mindbody API low-call regression guard
         run: python server/mindbody_api_budget_guard.py
 
+      - name: Mindbody usage persistence regression guard
+        run: python server/mindbody_usage_history_guard.py
+
       - name: Mindbody availability regression guard
         env:
           DATABASE_URL: sqlite:////tmp/classy-availability-guard.db
