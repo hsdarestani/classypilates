@@ -168,3 +168,13 @@
 }
 
 @media (min-width:761px) and (max-width:1180px) { .pro-grid { grid-template-columns: repeat(2,1fr); } }
+
+/* Customer workflow: keep actions ahead of reporting. */
+.customer-statistics > summary,.pass-history > summary{cursor:pointer;font-weight:700;font-size:14px;padding:8px 0;}
+.customer-statistics > .cards{margin-top:16px;}
+.pass-sale-grid{grid-template-columns:repeat(2,minmax(0,1fr));align-items:end;}
+.pass-sale-grid #passCustomerLabel{grid-column:1/-1;}
+.pass-sale-grid #passCustomerSearch,.pass-sale-grid #passAmount{min-height:44px;width:100%;min-width:0;box-sizing:border-box;}
+.pass-sale-grid #passCustomerLabel[hidden]{display:none;}
+.pass-sale-grid .pass-summary,.pass-sale-grid #sellPass{grid-column:1/-1;}
+@media(max-width:760px){.pass-sale-grid{gap:10px;}.pass-sale-grid select,.pass-sale-grid input{font-size:16px;min-height:44px;}.pass-sale-grid #sellPass{white-space:normal;}.customer-statistics .cards{grid-template-columns:repeat(2,minmax(0,1fr));}}

@@ -185,21 +185,21 @@
     const mindbodyCount=(counts.mindbody||0)+(counts.both||0);
     const loginCount=Number(counts.classy_logins||0);
 
-    const passPanel=has('customers.manage')?`<section class="panel pass-sale-panel"><div class="panel-head"><div><p class="kicker">ON-SITE SALES</p><h2>Sell a 10-Class Pass</h2><p>Class Credits are assigned to Classy customer accounts. Mindbody-only profiles remain visible in the same customer directory without creating an artificial login.</p></div></div><div class="pass-sale-grid"><label>PASS TYPE<select id="passMode"><option value="account">For customer account</option><option value="gift">As a gift code</option></select></label><label>PAYMENT<select id="passPayment"><option value="cash">Cash</option><option value="card">Card</option><option value="bank_transfer">Bank transfer</option><option value="other">Other</option></select></label><label id="passCustomerLabel">CUSTOMER<select id="passCustomer">${customerOptions}</select></label><div class="pass-summary"><span>10 CLASS CREDITS</span><b>219 € · 10 bookings</b><small>Valid across all Classy studios.</small></div><button class="primary" id="sellPass">Complete on-site sale</button></div><div id="passResult"></div>${sales.length?`<div class="pass-history"><h3>Recent passes</h3>${sales.slice(0,8).map(s=>`<div><span>${s.mode==='gift'?'Gift code':'Customer account'}</span><b>${esc(s.code||'10 credits assigned')}</b><small>${money(s.amount_cents)} · ${esc(s.payment_method)} · ${dt(s.created_at)}</small></div>`).join('')}</div>`:''}</section>`:'';
+    const passPanel=has('customers.manage')?`<section class="panel pass-sale-panel"><div class="panel-head"><div><p class="kicker">ON-SITE SALES</p><h2>Sell a 10-Class Pass</h2><p>Class Credits are assigned to Classy customer accounts. Mindbody-only profiles remain visible in the same customer directory without creating an artificial login.</p></div></div><div class="pass-sale-grid"><label>PASS TYPE<select id="passMode"><option value="account">For customer account</option><option value="gift">As a gift code</option></select></label><label>PAYMENT<select id="passPayment"><option value="cash">Cash</option><option value="card">Card</option><option value="bank_transfer">Bank transfer</option><option value="other">Other</option></select></label><label id="passCustomerLabel">CUSTOMER<input id="passCustomerSearch" type="search" aria-label="Search customer" placeholder="Search name or email…" autocomplete="off" style="width:100%;min-width:0"><select id="passCustomer"><option value="">Choose customer</option>${customerOptions}</select></label><div class="pass-summary"><span>10 CLASS CREDITS</span><b>219 € · 10 bookings</b><small>Valid across all Classy studios.</small></div><button class="primary" id="sellPass">Complete on-site sale</button></div><div id="passResult"></div>${sales.length?`<details class="pass-history"><summary>Recent passes</summary>${sales.slice(0,8).map(s=>`<div><span>${s.mode==='gift'?'Gift code':'Customer account'}</span><b>${esc(s.code||'10 credits assigned')}</b><small>${money(s.amount_cents)} · ${esc(s.payment_method)} · ${dt(s.created_at)}</small></div>`).join('')}</details>`:''}</section>`:'';
 
-    $('#view').innerHTML=`<div class="cards">
-      <article class="metric"><span>ALL CUSTOMERS</span><b>${Number(counts.total||0).toLocaleString()}</b><small>one unified directory</small></article>
-      <article class="metric"><span>MINDBODY</span><b>${mindbodyCount}</b><small>provider profiles</small></article>
-      <article class="metric"><span>CLASSY LOGINS</span><b>${loginCount}</b><small>customer accounts</small></article>
-      <article class="metric"><span>BOOKINGS</span><b>${Number(counts.bookings||0).toLocaleString()}</b><small>linked across both sources</small></article>
-    </div>
-    ${passPanel}
+    $('#view').innerHTML=`${passPanel}
     <section class="panel customer-directory-panel">
       <div class="panel-head"><div><p class="kicker">CUSTOMER DIRECTORY</p><h2>Customers</h2><p>Classy and Mindbody profiles live in the same list. Source stays visible on every profile.</p></div><button class="secondary" id="refreshMindbodyCustomers">Refresh Mindbody</button></div>
       <div class="list-toolbar customer-toolbar"><input id="customerSearch" type="search" placeholder="Search name, email, phone or Mindbody ID…"><select id="customerSourceFilter" aria-label="Filter customer source"><option value="">All sources</option><option value="Classy">Classy</option><option value="Mindbody">Mindbody</option><option value="Classy + Mindbody">Classy + Mindbody</option></select><select id="customerStateFilter" aria-label="Filter customer status"><option value="">All statuses</option><option value="active">Active</option><option value="inactive">Inactive</option></select><span id="customerCount"></span></div>
       <div id="customerDirectory"></div>
       <div class="customer-directory-pager" id="customerPager"><button class="secondary" type="button" id="customerPrev">← Previous</button><span id="customerPage"></span><button class="secondary" type="button" id="customerNext">Next →</button></div>
-    </section>`;
+    </section>
+    <details class="panel customer-statistics"><summary>Customer statistics</summary><div class="cards">
+      <article class="metric"><span>ALL CUSTOMERS</span><b>${Number(counts.total||0).toLocaleString()}</b><small>one unified directory</small></article>
+      <article class="metric"><span>MINDBODY</span><b>${mindbodyCount}</b><small>provider profiles</small></article>
+      <article class="metric"><span>CLASSY LOGINS</span><b>${loginCount}</b><small>customer accounts</small></article>
+      <article class="metric"><span>BOOKINGS</span><b>${Number(counts.bookings||0).toLocaleString()}</b><small>linked across both sources</small></article>
+    </div></details>`;
 
     const customerRows=rows=>{
       if(!rows.length)return '<div class="empty">No matching customers.</div>';
@@ -279,15 +279,32 @@
       }catch(error){toast(error.message);button.disabled=false;button.textContent=old}
     });
 
+    const passSearch=$('#passCustomerSearch'),passSelect=$('#passCustomer');
+    const passOptions=passSelect?Array.from(passSelect.options).slice(1).map(option=>({value:option.value,label:option.textContent})):[];
+    passSearch?.addEventListener('input',()=>{
+      const query=passSearch.value.trim().toLocaleLowerCase(),selected=passSelect.value;
+      const matches=passOptions.filter(option=>option.label.toLocaleLowerCase().includes(query));
+      passSelect.replaceChildren(new Option('Choose customer',''),...matches.map(option=>new Option(option.label,option.value)));
+      if(matches.some(option=>option.value===selected))passSelect.value=selected;
+    });
     $('#passMode')?.addEventListener('change',()=>{$('#passCustomerLabel').hidden=$('#passMode').value==='gift'});
     $('#sellPass')?.addEventListener('click',async()=>{
+      const button=$('#sellPass');
+      if(button.disabled)return;
       const mode=$('#passMode').value,payment_method=$('#passPayment').value,customer_id=mode==='account'?Number($('#passCustomer').value):null;
       if(mode==='account'&&!customer_id)return toast('Choose a Classy customer account');
-      const result=await api('/api/staff/class-passes/sell',{method:'POST',body:JSON.stringify({mode,customer_id,payment_method})});
-      const sale=result.sale;
-      $('#passResult').innerHTML=mode==='gift'?`<div class="voucher-result"><span>GIFT CODE CREATED</span><b>${esc(sale.code)}</b><p>Give this code to the recipient. It adds 10 credits after redemption.</p><button class="secondary" id="copyVoucher">Copy code</button></div>`:`<div class="voucher-result success"><span>PASS ASSIGNED</span><b>10 credits added</b><p>The customer now has ${sale.balance} available credits.</p></div>`;
-      $('#copyVoucher')?.addEventListener('click',async()=>{await navigator.clipboard.writeText(sale.code);toast('Code copied')});
-      toast('10-Class Pass created')
+      const credits=Number($('#passCredits')?.value||10),price=$('#passAmount'),raw=price?.value??'219.00',amount_cents=Math.round(Number(raw)*100);
+      if(!raw.trim()||!Number.isFinite(amount_cents)||amount_cents<0||price&&!price.checkValidity())return toast('Enter a valid price');
+      button.disabled=true;
+      try{
+        const result=await api('/api/staff/class-passes/sell',{method:'POST',body:JSON.stringify({mode,customer_id,payment_method,credits,amount_cents})});
+        const sale=result.sale,count=Number(sale.credits||credits);
+        $('#passResult').innerHTML=mode==='gift'?`<div class="voucher-result"><span>GIFT CODE CREATED</span><b>${esc(sale.code)}</b><p>Give this code to the recipient. It adds ${count} credits after redemption.</p><button class="secondary" id="copyVoucher">Copy code</button></div>`:`<div class="voucher-result success"><span>PASS ASSIGNED</span><b>${count} credits added</b><p>The customer now has ${sale.balance} available credits.</p></div>`;
+        $('#copyVoucher')?.addEventListener('click',async()=>{await navigator.clipboard.writeText(sale.code);toast('Code copied')});
+        toast('Class credits sold');
+        loadDirectory()
+      }catch(error){toast(error.message)}
+      finally{button.disabled=false}
     })
   }
 
