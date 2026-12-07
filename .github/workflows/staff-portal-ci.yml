@@ -39,6 +39,29 @@ jobs:
           node --check public/staff-validation.js
           node --check public/password-visibility.js
 
+      - name: Customer credit row wiring regression
+        run: |
+          node <<'JS'
+          const fs = require('node:fs');
+          const assert = require('node:assert/strict');
+          const vm = require('node:vm');
+          const source = fs.readFileSync('public/staff.js', 'utf8');
+          const start = source.indexOf('    const wireRows=()=>{', source.indexOf('async function customers()'));
+          const end = source.indexOf('    const pageState=', start);
+          assert.ok(start >= 0 && end > start);
+          const wiring = source.slice(start, end) + '\nwireRows();';
+          for (const count of [0, 1, 3]) {
+            const buttons = Array.from({length:count}, () => ({}));
+            const context = {
+              $: selector => buttons[0] || null,
+              $$: selector => selector === '[data-credit]' ? buttons : [],
+            };
+            vm.runInNewContext(wiring, context);
+            assert.ok(buttons.every(button => typeof button.onclick === 'function'));
+          }
+          console.log('Customer credit wiring: empty, single and multiple rows OK');
+          JS
+
       - name: Python syntax
         run: |
           python -m py_compile server/main.py server/feedback_app.py server/runtime_app.py
