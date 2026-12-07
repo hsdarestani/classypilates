@@ -219,7 +219,7 @@
     };
 
     const wireRows=()=>{
-      $('[data-credit]').forEach(button=>button.onclick=async()=>{
+      $$('[data-credit]').forEach(button=>button.onclick=async()=>{
         const de=(localStorage.getItem('classyLanguage')||'en').toLowerCase().startsWith('de');
         const value=prompt(de?'Neues Gesamtguthaben eingeben (nicht die Anzahl zusätzlicher Credits):':'Enter the new total credit balance (not the number to add):',button.dataset.current);
         if(value===null)return;
