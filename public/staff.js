@@ -177,18 +177,12 @@
   async function bookings(){const d=await api('/api/staff/bookings');let mb={};try{mb=await api('/api/staff/mindbody/status')}catch(_){}$('#view').innerHTML=`<section class="panel"><div class="panel-head"><div><p class="kicker">MINDBODY MIRROR</p><h2>${mb.configured?'Live two-way sync':'Setup required'}</h2><p>${mb.last_synced_at?'Last sync '+dt(mb.last_synced_at):'Waiting for first live sync'} · ${mb.pending||0} pending · ${mb.failed||0} failed</p></div>${has('bookings.manage')?'<button class="secondary" id="syncMindbody">Sync now</button>':''}</div></section><section class="panel"><div class="panel-head"><div><p class="kicker">BOOKING MANAGEMENT</p><h2>Website & Mindbody bookings</h2><p>${d.bookings.length} mirrored entries · customer, source, payment and sync state.</p></div></div>${d.bookings.length?bookingTable(d.bookings):'<div class="empty">No bookings yet.</div>'}</section>`;$('#syncMindbody')?.addEventListener('click',async()=>{await api('/api/staff/mindbody/sync',{method:'POST'});toast('Mindbody sync queued')});$$('[data-booking]').forEach(b=>b.onclick=async()=>{await api(`/api/staff/bookings/${b.dataset.booking}`,{method:'PATCH',body:JSON.stringify({status:b.dataset.status})});toast('Booking updated');bookings()})}
 
   async function customers(){
-    const d=await api('/api/staff/customers?limit=50&offset=0&include_accounts=true');
-    let sales=[];try{sales=(await api('/api/staff/class-passes')).sales}catch(_){}
-    const localAccounts=d.local_accounts||[];
-    const customerOptions=localAccounts.map(x=>`<option value="${x.id}">${esc([x.first_name,x.last_name].filter(Boolean).join(' ')||x.email)} · ${esc(x.email)}</option>`).join('');
+    const d=await api('/api/staff/customers?limit=50&offset=0');
     const counts=d.counts||{};
     const mindbodyCount=(counts.mindbody||0)+(counts.both||0);
     const loginCount=Number(counts.classy_logins||0);
 
-    const passPanel=has('customers.manage')?`<section class="panel pass-sale-panel"><div class="panel-head"><div><p class="kicker">ON-SITE SALES</p><h2>Sell a 10-Class Pass</h2><p>Class Credits are assigned to Classy customer accounts. Mindbody-only profiles remain visible in the same customer directory without creating an artificial login.</p></div></div><div class="pass-sale-grid"><label>PASS TYPE<select id="passMode"><option value="account">For customer account</option><option value="gift">As a gift code</option></select></label><label>PAYMENT<select id="passPayment"><option value="cash">Cash</option><option value="card">Card</option><option value="bank_transfer">Bank transfer</option><option value="other">Other</option></select></label><label id="passCustomerLabel">CUSTOMER<input id="passCustomerSearch" type="search" aria-label="Search customer" placeholder="Search name or email…" autocomplete="off" style="width:100%;min-width:0"><select id="passCustomer"><option value="">Choose customer</option>${customerOptions}</select></label><div class="pass-summary"><span>10 CLASS CREDITS</span><b>219 € · 10 bookings</b><small>Valid across all Classy studios.</small></div><button class="primary" id="sellPass">Complete on-site sale</button></div><div id="passResult"></div>${sales.length?`<details class="pass-history"><summary>Recent passes</summary>${sales.slice(0,8).map(s=>`<div><span>${s.mode==='gift'?'Gift code':'Customer account'}</span><b>${esc(s.code||'10 credits assigned')}</b><small>${money(s.amount_cents)} · ${esc(s.payment_method)} · ${dt(s.created_at)}</small></div>`).join('')}</details>`:''}</section>`:'';
-
-    $('#view').innerHTML=`${passPanel}
-    <section class="panel customer-directory-panel">
+    $('#view').innerHTML=`    <section class="panel customer-directory-panel">
       <div class="panel-head"><div><p class="kicker">CUSTOMER DIRECTORY</p><h2>Customers</h2><p>Classy and Mindbody profiles live in the same list. Source stays visible on every profile.</p></div><button class="secondary" id="refreshMindbodyCustomers">Refresh Mindbody</button></div>
       <div class="list-toolbar customer-toolbar"><input id="customerSearch" type="search" placeholder="Search name, email, phone or Mindbody ID…"><select id="customerSourceFilter" aria-label="Filter customer source"><option value="">All sources</option><option value="Classy">Classy</option><option value="Mindbody">Mindbody</option><option value="Classy + Mindbody">Classy + Mindbody</option></select><select id="customerStateFilter" aria-label="Filter customer status"><option value="">All statuses</option><option value="active">Active</option><option value="inactive">Inactive</option></select><span id="customerCount"></span></div>
       <div id="customerDirectory"></div>
@@ -218,14 +212,23 @@
           <div><b>${x.has_login?`${Number(x.credits||0)} credits`:esc(providerState)}</b><small>${x.birth_date?esc(x.birth_date):x.has_login?'login enabled':'provider profile'}</small></div>
           <div class="actions">
             ${x.mindbody_client_id?`<button class="secondary" data-mb-customer="${esc(x.mindbody_client_id)}">Details</button>`:''}
-            ${x.local_id&&has('customers.manage')?`<button class="secondary" data-credit="${x.local_id}" data-current="${Number(x.credits||0)}">Credits</button><button class="${x.is_active?'danger':'secondary'}" data-customer-state="${x.local_id}" data-active="${x.is_active?'0':'1'}">${x.is_active?'Disable':'Activate'}</button>`:''}
+            ${x.local_id&&has('customers.manage')?`<button class="secondary" data-credit="${x.local_id}" data-current="${Number(x.credits||0)}">Edit credits</button><button class="${x.is_active?'danger':'secondary'}" data-customer-state="${x.local_id}" data-active="${x.is_active?'0':'1'}">${x.is_active?'Disable':'Activate'}</button>`:''}
           </div>
         </div>`
       }).join('')}</div>`
     };
 
     const wireRows=()=>{
-      $$('[data-credit]').forEach(button=>button.onclick=async()=>{const value=prompt('New Class Credit balance',button.dataset.current);if(value===null)return;const credits=Number(value);if(!Number.isInteger(credits)||credits<0)return toast('Enter a valid number');await api(`/api/staff/customers/${button.dataset.credit}`,{method:'PATCH',body:JSON.stringify({credits})});toast('Credits updated');loadDirectory()});
+      $('[data-credit]').forEach(button=>button.onclick=async()=>{
+        const de=(localStorage.getItem('classyLanguage')||'en').toLowerCase().startsWith('de');
+        const value=prompt(de?'Neues Gesamtguthaben eingeben (nicht die Anzahl zusätzlicher Credits):':'Enter the new total credit balance (not the number to add):',button.dataset.current);
+        if(value===null)return;
+        const credits=Number(value);
+        if(!value.trim()||!Number.isSafeInteger(credits)||credits<0||credits>2147483647)return toast(de?'Bitte eine gültige ganze Zahl eingeben.':'Enter a valid whole number.');
+        button.disabled=true;
+        try{await api(`/api/staff/customers/${button.dataset.credit}`,{method:'PATCH',body:JSON.stringify({credits})});toast(de?'Kursguthaben aktualisiert.':'Credits updated');await loadDirectory()}
+        catch(error){toast(error.message)}finally{button.disabled=false}
+      });
       $$('[data-customer-state]').forEach(button=>button.onclick=async()=>{await api(`/api/staff/customers/${button.dataset.customerState}`,{method:'PATCH',body:JSON.stringify({is_active:button.dataset.active==='1'})});toast('Customer status updated');loadDirectory()});
       $$('[data-mb-customer]').forEach(button=>{button.onclick=()=>mindbodyCustomerModal(button.dataset.mbCustomer,d.customers.find(x=>String(x.mindbody_client_id)===String(button.dataset.mbCustomer)))})
     };
@@ -279,33 +282,7 @@
       }catch(error){toast(error.message);button.disabled=false;button.textContent=old}
     });
 
-    const passSearch=$('#passCustomerSearch'),passSelect=$('#passCustomer');
-    const passOptions=passSelect?Array.from(passSelect.options).slice(1).map(option=>({value:option.value,label:option.textContent})):[];
-    passSearch?.addEventListener('input',()=>{
-      const query=passSearch.value.trim().toLocaleLowerCase(),selected=passSelect.value;
-      const matches=passOptions.filter(option=>option.label.toLocaleLowerCase().includes(query));
-      passSelect.replaceChildren(new Option('Choose customer',''),...matches.map(option=>new Option(option.label,option.value)));
-      if(matches.some(option=>option.value===selected))passSelect.value=selected;
-    });
-    $('#passMode')?.addEventListener('change',()=>{$('#passCustomerLabel').hidden=$('#passMode').value==='gift'});
-    $('#sellPass')?.addEventListener('click',async()=>{
-      const button=$('#sellPass');
-      if(button.disabled)return;
-      const mode=$('#passMode').value,payment_method=$('#passPayment').value,customer_id=mode==='account'?Number($('#passCustomer').value):null;
-      if(mode==='account'&&!customer_id)return toast('Choose a Classy customer account');
-      const credits=Number($('#passCredits')?.value||10),price=$('#passAmount'),raw=price?.value??'219.00',amount_cents=Math.round(Number(raw)*100);
-      if(!raw.trim()||!Number.isFinite(amount_cents)||amount_cents<0||price&&!price.checkValidity())return toast('Enter a valid price');
-      button.disabled=true;
-      try{
-        const result=await api('/api/staff/class-passes/sell',{method:'POST',body:JSON.stringify({mode,customer_id,payment_method,credits,amount_cents})});
-        const sale=result.sale,count=Number(sale.credits||credits);
-        $('#passResult').innerHTML=mode==='gift'?`<div class="voucher-result"><span>GIFT CODE CREATED</span><b>${esc(sale.code)}</b><p>Give this code to the recipient. It adds ${count} credits after redemption.</p><button class="secondary" id="copyVoucher">Copy code</button></div>`:`<div class="voucher-result success"><span>PASS ASSIGNED</span><b>${count} credits added</b><p>The customer now has ${sale.balance} available credits.</p></div>`;
-        $('#copyVoucher')?.addEventListener('click',async()=>{await navigator.clipboard.writeText(sale.code);toast('Code copied')});
-        toast('Class credits sold');
-        loadDirectory()
-      }catch(error){toast(error.message)}
-      finally{button.disabled=false}
-    })
+
   }
 
   async function customerProfileModal({email='',mindbodyClientId='',localId='',name='Customer'}={}){
