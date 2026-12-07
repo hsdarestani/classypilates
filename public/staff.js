@@ -225,9 +225,17 @@
         if(value===null)return;
         const credits=Number(value);
         if(!value.trim()||!Number.isSafeInteger(credits)||credits<0||credits>2147483647)return toast(de?'Bitte eine gültige ganze Zahl eingeben.':'Enter a valid whole number.');
+        const expected_credits=Number(button.dataset.current);
+        if(credits===expected_credits)return;
+        const reason=prompt(de?'Grund der Guthabenänderung (Pflichtfeld):':'Reason for credit adjustment (required):','');
+        if(reason===null)return;
+        if(!reason.trim()||reason.trim().length>500)return toast(de?'Bitte einen Grund mit maximal 500 Zeichen eingeben.':'Enter a reason of up to 500 characters.');
         button.disabled=true;
-        try{await api(`/api/staff/customers/${button.dataset.credit}`,{method:'PATCH',body:JSON.stringify({credits})});toast(de?'Kursguthaben aktualisiert.':'Credits updated');await loadDirectory()}
-        catch(error){toast(error.message)}finally{button.disabled=false}
+        try{await api(`/api/staff/customers/${button.dataset.credit}`,{method:'PATCH',body:JSON.stringify({credits,expected_credits,reason:reason.trim()})});toast(de?'Kursguthaben aktualisiert.':'Credits updated');await loadDirectory()}
+        catch(error){
+          if(error.response?.status===409){toast(de?'Guthaben wurde zwischenzeitlich geändert. Bitte erneut prüfen.':'Balance changed in the meantime. Please review and retry.');await loadDirectory()}
+          else toast(error.message)
+        }finally{button.disabled=false}
       });
       $$('[data-customer-state]').forEach(button=>button.onclick=async()=>{await api(`/api/staff/customers/${button.dataset.customerState}`,{method:'PATCH',body:JSON.stringify({is_active:button.dataset.active==='1'})});toast('Customer status updated');loadDirectory()});
       $$('[data-mb-customer]').forEach(button=>{button.onclick=()=>mindbodyCustomerModal(button.dataset.mbCustomer,d.customers.find(x=>String(x.mindbody_client_id)===String(button.dataset.mbCustomer)))})
@@ -302,6 +310,12 @@
         '<div class="customer-detail-grid"><div><span>EMAIL</span><b>'+esc(x.email||'—')+'</b></div><div><span>PHONE</span><b>'+esc(x.phone||'—')+'</b></div><div><span>DATE OF BIRTH</span><b>'+esc(x.birth_date||'—')+'</b></div><div><span>STATUS</span><b>'+(active?'Active':'Inactive')+'</b></div><div><span>SOURCE</span><b>'+esc(x.source||'—')+'</b></div><div><span>MINDBODY ID</span><b>'+esc(x.mindbody_client_id||'—')+'</b></div><div><span>CLASSY CREDITS</span><b>'+(x.has_login?Number(x.credits||0):'—')+'</b></div><div><span>MINDBODY BALANCE</span><b>'+esc(x.account_balance||'—')+'</b></div><div><span>CLIENT TYPE</span><b>'+esc(x.client_type||'—')+'</b></div><div><span>HOME LOCATION</span><b>'+esc(x.home_location||'—')+'</b></div></div>'+
         (x.mindbody_client_id?'<div class="customer-profile-actions"><button class="secondary" type="button" id="liveMindbodyProfile">Live Mindbody details</button></div>':'')+
         '<div class="customer-profile-history"><div class="panel-head compact"><div><p class="kicker">HISTORY</p><h3>Recent bookings</h3></div></div>'+history+'</div>';
+      if(Array.isArray(payload.credit_history)){
+        const de=(localStorage.getItem('classyLanguage')||'en').toLowerCase().startsWith('de');
+        const entries=payload.credit_history;
+        const rows=entries.map(e=>'<article style="border-top:1px solid #ddd7cc;padding:12px 0;overflow-wrap:anywhere"><div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap"><b style="color:'+(e.delta>0?'#28623b':'#9b3939')+'">'+(e.delta>0?'+':'')+Number(e.delta)+' '+(de?'Guthaben':'credits')+'</b><small>'+esc(dt(e.created_at))+'</small></div><p style="margin:5px 0"><b>'+Number(e.before)+' → '+Number(e.after)+'</b></p><p style="margin:4px 0">'+esc(e.reason)+'</p><small>'+esc(e.actor_name)+' · '+esc(e.actor_email)+'</small></article>').join('');
+        card.insertAdjacentHTML('beforeend','<section class="customer-profile-history"><div class="panel-head compact"><div><h3>'+(de?'Guthabenverlauf':'Credit history')+'</h3><p>'+(de?'Letzte 100 manuelle Änderungen':'Last 100 manual adjustments')+'</p></div></div>'+(rows||'<div class="empty">'+(de?'Noch keine manuellen Änderungen erfasst.':'No manual adjustments recorded yet.')+'</div>')+'</section>');
+      }
       if(payload.shop_orders){
         const orders=payload.shop_orders;
         card.insertAdjacentHTML('beforeend','<div class="customer-profile-history"><div class="panel-head compact"><div><p class="kicker">ONLINE PURCHASES</p><h3>Shop orders ('+orders.total+')</h3><p>Order allocation is not the current credit balance.</p></div><button type="button" class="secondary" id="customerShopOrders">View all</button></div>'+shopOrderTable(orders.orders)+'</div>');
