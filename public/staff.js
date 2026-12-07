@@ -289,13 +289,22 @@
     });
     $('#passMode')?.addEventListener('change',()=>{$('#passCustomerLabel').hidden=$('#passMode').value==='gift'});
     $('#sellPass')?.addEventListener('click',async()=>{
+      const button=$('#sellPass');
+      if(button.disabled)return;
       const mode=$('#passMode').value,payment_method=$('#passPayment').value,customer_id=mode==='account'?Number($('#passCustomer').value):null;
       if(mode==='account'&&!customer_id)return toast('Choose a Classy customer account');
-      const result=await api('/api/staff/class-passes/sell',{method:'POST',body:JSON.stringify({mode,customer_id,payment_method})});
-      const sale=result.sale;
-      $('#passResult').innerHTML=mode==='gift'?`<div class="voucher-result"><span>GIFT CODE CREATED</span><b>${esc(sale.code)}</b><p>Give this code to the recipient. It adds 10 credits after redemption.</p><button class="secondary" id="copyVoucher">Copy code</button></div>`:`<div class="voucher-result success"><span>PASS ASSIGNED</span><b>10 credits added</b><p>The customer now has ${sale.balance} available credits.</p></div>`;
-      $('#copyVoucher')?.addEventListener('click',async()=>{await navigator.clipboard.writeText(sale.code);toast('Code copied')});
-      toast('10-Class Pass created')
+      const credits=Number($('#passCredits')?.value||10),price=$('#passAmount'),raw=price?.value??'219.00',amount_cents=Math.round(Number(raw)*100);
+      if(!raw.trim()||!Number.isFinite(amount_cents)||amount_cents<0||price&&!price.checkValidity())return toast('Enter a valid price');
+      button.disabled=true;
+      try{
+        const result=await api('/api/staff/class-passes/sell',{method:'POST',body:JSON.stringify({mode,customer_id,payment_method,credits,amount_cents})});
+        const sale=result.sale,count=Number(sale.credits||credits);
+        $('#passResult').innerHTML=mode==='gift'?`<div class="voucher-result"><span>GIFT CODE CREATED</span><b>${esc(sale.code)}</b><p>Give this code to the recipient. It adds ${count} credits after redemption.</p><button class="secondary" id="copyVoucher">Copy code</button></div>`:`<div class="voucher-result success"><span>PASS ASSIGNED</span><b>${count} credits added</b><p>The customer now has ${sale.balance} available credits.</p></div>`;
+        $('#copyVoucher')?.addEventListener('click',async()=>{await navigator.clipboard.writeText(sale.code);toast('Code copied')});
+        toast('Class credits sold');
+        loadDirectory()
+      }catch(error){toast(error.message)}
+      finally{button.disabled=false}
     })
   }
 
