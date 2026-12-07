@@ -372,7 +372,12 @@ class FitnessPresale(Base):
     consented_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
-Base.metadata.create_all(engine)
+# Serialize PostgreSQL metadata creation across the API and deploy-time helper processes.
+# Transaction-scoped lock is released automatically on commit or rollback.
+with engine.begin() as schema_connection:
+    if engine.dialect.name == "postgresql":
+        schema_connection.execute(text("SELECT pg_advisory_xact_lock(1948706312)"))
+    Base.metadata.create_all(schema_connection)
 
 
 def migrate_schema():
