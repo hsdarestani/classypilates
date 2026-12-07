@@ -207,6 +207,20 @@ class CustomerProfile(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
     user: Mapped[User] = relationship(back_populates="customer_profile")
 
+class CreditAdjustment(Base):
+    """Append-only audit records for manual staff credit changes."""
+    __tablename__ = "credit_adjustments"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    customer_id: Mapped[int] = mapped_column(Integer, index=True)
+    actor_id: Mapped[int] = mapped_column(Integer)
+    actor_email: Mapped[str] = mapped_column(String(255))
+    actor_name: Mapped[str] = mapped_column(String(255))
+    balance_before: Mapped[int] = mapped_column(Integer)
+    balance_after: Mapped[int] = mapped_column(Integer)
+    delta: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
 class Studio(Base):
     __tablename__ = "studios"
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
@@ -833,6 +847,8 @@ class PasswordResetIn(BaseModel):
 
 class CustomerAdminUpdate(BaseModel):
     credits: Optional[int] = None
+    expected_credits: Optional[int] = None
+    reason: Optional[str] = None
     is_active: Optional[bool] = None
 
 class ClassIn(BaseModel):
@@ -1867,6 +1883,16 @@ def staff_customer_profile(
         "source": b.source,
     } for b in bookings]
     result = {"customer": unified, "bookings": history}
+    if customer is not None and can(user, "customers.manage"):
+        adjustments = db.scalars(select(CreditAdjustment).where(
+            CreditAdjustment.customer_id == customer.id
+        ).order_by(CreditAdjustment.id.desc()).limit(100)).all()
+        result["credit_history"] = [{
+            "id": entry.id, "before": entry.balance_before, "after": entry.balance_after,
+            "delta": entry.delta, "reason": entry.reason, "actor_id": entry.actor_id,
+            "actor_name": entry.actor_name, "actor_email": entry.actor_email,
+            "created_at": as_utc(entry.created_at).isoformat(),
+        } for entry in adjustments]
     if can(user, "finance.view") and customer_email:
         result["shop_orders"] = _staff_shop_orders(db, email=customer_email, limit=10)
     return result
@@ -1874,12 +1900,35 @@ def staff_customer_profile(
 
 @app.patch("/api/staff/customers/{customer_id}")
 def update_customer(customer_id: int, data: CustomerAdminUpdate, user: User = Depends(require("customers.manage")), db: Session = Depends(db_session)):
-    customer = db.get(User, customer_id)
+    customer = db.scalar(select(User).where(User.id == customer_id).with_for_update())
     if not customer or not any(role.name == "Customer" for role in customer.roles):
         raise HTTPException(404, "customer_not_found")
-    profile = get_customer_profile(customer, db)
     if data.credits is not None:
-        profile.credits = max(0, data.credits)
+        reason = (data.reason or "").strip()
+        if not reason or len(reason) > 500:
+            raise HTTPException(400, "credit_reason_required")
+        if not 0 <= data.credits <= 2147483647:
+            raise HTTPException(400, "invalid_credit_balance")
+        if data.expected_credits is None:
+            raise HTTPException(400, "expected_credit_balance_required")
+        profile = db.scalar(select(CustomerProfile).where(
+            CustomerProfile.user_id == customer.id
+        ).with_for_update())
+        before = int(profile.credits or 0) if profile else 0
+        if before != data.expected_credits:
+            raise HTTPException(409, "credit_balance_changed")
+        if before != data.credits:
+            if profile is None:
+                profile = CustomerProfile(user_id=customer.id, credits=0)
+                db.add(profile)
+            profile.credits = data.credits
+            db.add(CreditAdjustment(
+                customer_id=customer.id, actor_id=user.id,
+                actor_email=user.email,
+                actor_name=" ".join(filter(None, [user.first_name, user.last_name])) or user.email,
+                balance_before=before, balance_after=data.credits,
+                delta=data.credits - before, reason=reason,
+            ))
     if data.is_active is not None:
         customer.is_active = data.is_active
     db.commit()
