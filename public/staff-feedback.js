@@ -47,7 +47,7 @@
     const credits=document.querySelector('#passCredits'),price=document.querySelector('#passAmount');
     const update=()=>{
       const count=Number(credits.value||10),known=knownPrices[count];
-      if(known!=null)price.value=(known/100).toFixed(2);else if(credits.dataset.last!==String(count))price.value='';
+      if(credits.dataset.last!==String(count))price.value=known!=null?(known/100).toFixed(2):'';
       credits.dataset.last=String(count);
       if(summary){summary.querySelector('span').textContent=`${count} CLASS CREDIT${count===1?'':'S'}`;summary.querySelector('b').textContent=`${price.value?price.value.replace('.',',')+' € · ':''}${count} booking${count===1?'':'s'}`;summary.querySelector('small').textContent='Valid across all Classy studios.'}
     };
@@ -55,7 +55,7 @@
     const result=panel.querySelector('#passResult');
     if(result)new MutationObserver(()=>{
       const count=Number(credits.value||10);
-      result.querySelectorAll('p,b').forEach(el=>{el.textContent=el.textContent.replace(/10 credits?/gi,`${count} credit${count===1?'':'s'}`).replace(/adds 10 credits/gi,`adds ${count} credits`)})
+      result.querySelectorAll('p,b').forEach(el=>{const next=el.textContent.replace(/10 credits?/gi,`${count} credit${count===1?'':'s'}`);if(next!==el.textContent)el.textContent=next})
     }).observe(result,{childList:true,subtree:true});
     const title=panel.querySelector('.panel-head h2');if(title)title.textContent='Sell Class Credits';
     const copy=panel.querySelector('.panel-head p:last-child');if(copy)copy.textContent='Sell 1, 5, 10, 20, 30 or 50 credits to a customer account or as a gift code.';
