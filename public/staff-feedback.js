@@ -19,17 +19,6 @@
         }
       }catch(_){ }
     }
-    if(url==='/api/staff/class-passes/sell'&&method==='POST'&&typeof opt.body==='string'){
-      try{
-        const body=JSON.parse(opt.body);
-        const credits=Number(document.querySelector('#passCredits')?.value||10);
-        const rawPrice=document.querySelector('#passAmount')?.value;
-        const amount=Math.round(Number(String(rawPrice||'').replace(',','.'))*100);
-        body.credits=credits;
-        if(Number.isFinite(amount)&&amount>=0)body.amount_cents=amount;
-        next={...opt,body:JSON.stringify(body)};
-      }catch(_){ }
-    }
     return originalFetch(input,next);
   };
 
@@ -52,11 +41,6 @@
       if(summary){summary.querySelector('span').textContent=`${count} CLASS CREDIT${count===1?'':'S'}`;summary.querySelector('b').textContent=`${price.value?price.value.replace('.',',')+' € · ':''}${count} booking${count===1?'':'s'}`;summary.querySelector('small').textContent='Valid across all Classy studios.'}
     };
     credits.addEventListener('change',update);price.addEventListener('input',update);update();
-    const result=panel.querySelector('#passResult');
-    if(result)new MutationObserver(()=>{
-      const count=Number(credits.value||10);
-      result.querySelectorAll('p,b').forEach(el=>{const next=el.textContent.replace(/10 credits?/gi,`${count} credit${count===1?'':'s'}`);if(next!==el.textContent)el.textContent=next})
-    }).observe(result,{childList:true,subtree:true});
     const title=panel.querySelector('.panel-head h2');if(title)title.textContent='Sell Class Credits';
     const copy=panel.querySelector('.panel-head p:last-child');if(copy)copy.textContent='Sell 1, 5, 10, 20, 30 or 50 credits to a customer account or as a gift code.';
   }
