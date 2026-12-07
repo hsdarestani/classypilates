@@ -31,14 +31,14 @@ jobs:
             UNION ALL
             SELECT 'class_today',b.* FROM bookings b JOIN classes c ON c.id=b.class_id WHERE (c.starts_at AT TIME ZONE 'Europe/Berlin')::date='2026-12-07'
           )
-          SELECT concat_ws('|','BOOKING',scope,source,status,payment_status,payment_method,mindbody_sync_status,count(*),'missing_visit='||count(*) FILTER(WHERE nullif(mindbody_visit_id,'') IS NULL),'missing_client='||count(*) FILTER(WHERE nullif(mindbody_client_id,'') IS NULL),'has_error='||count(*) FILTER(WHERE nullif(mindbody_sync_error,'') IS NOT NULL)) FROM scoped GROUP BY scope,source,status,payment_status,payment_method,mindbody_sync_status ORDER BY 1,2,3,4,5,6,7;
+          SELECT concat_ws('|','BOOKING',scope,source,status,payment_status,payment_method,mindbody_sync_status,count(*),'missing_visit='||count(*) FILTER(WHERE nullif(mindbody_visit_id,'') IS NULL),'missing_client='||count(*) FILTER(WHERE nullif(mindbody_client_id,'') IS NULL),'has_error='||count(*) FILTER(WHERE nullif(mindbody_sync_error,'') IS NOT NULL)) FROM scoped GROUP BY scope,source,status,payment_status,payment_method,mindbody_sync_status ORDER BY 1;
           WITH scoped AS (
             SELECT 'created_today' scope,b.* FROM bookings b WHERE (created_at AT TIME ZONE 'Europe/Berlin')::date='2026-12-07'
             UNION ALL
             SELECT 'class_today',b.* FROM bookings b JOIN classes c ON c.id=b.class_id WHERE (c.starts_at AT TIME ZONE 'Europe/Berlin')::date='2026-12-07'
           )
           SELECT concat_ws('|','ACCOUNT_LINK',scope,count(*),'registered_email_no_link='||count(*) FILTER(WHERE EXISTS(SELECT 1 FROM users u WHERE lower(u.email)=lower(scoped.email)) AND NOT EXISTS(SELECT 1 FROM customer_booking_links l WHERE l.booking_id=scoped.id))) FROM scoped WHERE source='website' AND status='reserved' GROUP BY scope;
-          SELECT concat_ws('|','PAYMENT',coalesce(nullif(po.mindbody_sale_status,''),'empty'),count(*),'has_error='||count(*) FILTER(WHERE nullif(po.mindbody_sale_error,'') IS NOT NULL)) FROM payment_orders po JOIN bookings b ON b.reference=po.booking_reference JOIN classes c ON c.id=b.class_id WHERE po.status='paid' AND ((po.created_at AT TIME ZONE 'Europe/Berlin')::date='2026-12-07' OR (c.starts_at AT TIME ZONE 'Europe/Berlin')::date='2026-12-07') GROUP BY 2;
+          SELECT concat_ws('|','PAYMENT',coalesce(nullif(po.mindbody_sale_status,''),'empty'),count(*),'has_error='||count(*) FILTER(WHERE nullif(po.mindbody_sale_error,'') IS NOT NULL)) FROM payment_orders po JOIN bookings b ON b.reference=po.booking_reference JOIN classes c ON c.id=b.class_id WHERE po.status='paid' AND ((po.created_at AT TIME ZONE 'Europe/Berlin')::date='2026-12-07' OR (c.starts_at AT TIME ZONE 'Europe/Berlin')::date='2026-12-07') GROUP BY coalesce(nullif(po.mindbody_sale_status,''),'empty');
           ROLLBACK;
           SQL
           REMOTE
