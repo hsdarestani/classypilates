@@ -43,6 +43,12 @@ jobs:
           ElementTree.parse(public / "sitemap.xml")
           PY
 
+      - name: Install backend dependencies for credit audit
+        run: pip install -r server/requirements.txt
+
+      - name: Manual credit audit regression guard
+        run: python server/manual_credit_audit_guard.py
+
       - name: Daily unpaid booking cleanup regression guard
         run: python server/daily_unpaid_cleanup_guard.py
 
