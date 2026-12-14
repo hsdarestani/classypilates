@@ -1,0 +1,112 @@
+name: Close remaining verified cancellation exceptions
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/close-cancellation-exceptions.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: classy-confirmed-cancellation-repair
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install SSH utility
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq sshpass
+      - name: Classify exceptions and restore unambiguous late payment credit
+        env:
+          HOST: ${{ secrets.HOST }}
+          PASS: ${{ secrets.PASS }}
+        run: |
+          set -euo pipefail
+          export SSHPASS="$PASS"
+          sshpass -e ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 root@"$HOST" 'cd /opt/classypilates && docker compose exec -T db sh -lc '\''psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At'\''' <<'SQL'
+          BEGIN;
+          SET LOCAL lock_timeout='10s';
+          CREATE TEMP TABLE outstanding ON COMMIT DROP AS
+          SELECT b.id AS booking_id,
+                 b.studio_cancelled_at IS NOT NULL OR
+                    (b.mindbody_sync_status='cancelled_remote' AND b.mindbody_synced_at IS NOT NULL
+                     AND b.mindbody_synced_at=c.mindbody_synced_at) AS studio_proven
+          FROM bookings b JOIN classes c ON c.id=b.class_id
+          WHERE b.source='website' AND b.status='cancelled' AND c.status='cancelled'
+          AND b.payment_method IN ('sumup','sumup_refund_required')
+          AND b.payment_status IN ('paid','paid_cancelled');
+          DO $repair$
+          DECLARE
+            row_info record;
+            b bookings%ROWTYPE;
+            o payment_orders%ROWTYPE;
+            uid integer;
+            before_credit integer;
+            late_restored integer:=0;
+            manual_confirmed integer:=0;
+            guest_queued integer:=0;
+            ambiguous_manual integer:=0;
+            invalid_order integer:=0;
+            unresolved_account integer:=0;
+            unproven integer:=0;
+          BEGIN
+            FOR row_info IN SELECT * FROM outstanding ORDER BY booking_id LOOP
+              SELECT * INTO b FROM bookings WHERE id=row_info.booking_id FOR UPDATE;
+              IF NOT row_info.studio_proven THEN unproven:=unproven+1; CONTINUE; END IF;
+              IF (SELECT count(*) FROM payment_orders WHERE booking_reference=b.reference)<>1 THEN invalid_order:=invalid_order+1; CONTINUE; END IF;
+              SELECT * INTO o FROM payment_orders WHERE booking_reference=b.reference FOR UPDATE;
+              IF o.provider<>'sumup' OR lower(o.email)<>lower(b.email) OR o.amount_cents<>b.amount_cents
+                OR b.amount_cents<=0 OR NOT ((b.payment_status='paid' AND o.status='paid' AND o.credited)
+                OR (b.payment_status='paid_cancelled' AND o.status='paid_cancelled' AND NOT o.credited AND b.payment_method='sumup_refund_required')) THEN
+                invalid_order:=invalid_order+1; CONTINUE;
+              END IF;
+              SELECT u.id INTO uid FROM customer_booking_links l JOIN users u ON u.id=l.user_id
+                 WHERE l.booking_id=b.id AND lower(u.email)=lower(b.email);
+              IF uid IS NULL THEN
+                IF (SELECT count(*) FROM users WHERE lower(email)=lower(b.email))=0 AND
+                   NOT EXISTS(SELECT 1 FROM customer_booking_links WHERE booking_id=b.id) THEN
+                  -- No account exists: the verified booking credit is claimable
+                  -- exactly once on signup with the booking email.
+                  UPDATE bookings SET payment_method='sumup',payment_status='paid',
+                    studio_cancelled_at=coalesce(studio_cancelled_at,mindbody_synced_at,now()) WHERE id=b.id;
+                  UPDATE payment_orders SET status='paid',credited=true,updated_at=now() WHERE id=o.id;
+                  guest_queued:=guest_queued+1;
+                ELSE unresolved_account:=unresolved_account+1;
+                END IF;
+                CONTINUE;
+              END IF;
+              SELECT credits INTO before_credit FROM customer_profiles WHERE user_id=uid FOR UPDATE;
+              IF NOT FOUND THEN unresolved_account:=unresolved_account+1; CONTINUE; END IF;
+              IF EXISTS(SELECT 1 FROM credit_adjustments a WHERE a.customer_id=uid
+                 AND a.delta>=1 AND a.created_at>=b.created_at AND position(lower(b.reference) in lower(a.reason))>0) THEN
+                UPDATE bookings SET payment_method='sumup_credit_refunded',payment_status='paid',
+                   studio_cancelled_at=coalesce(studio_cancelled_at,mindbody_synced_at,now()) WHERE id=b.id;
+                UPDATE payment_orders SET status='paid',credited=true,updated_at=now() WHERE id=o.id;
+                manual_confirmed:=manual_confirmed+1; CONTINUE;
+              END IF;
+              IF EXISTS(SELECT 1 FROM credit_adjustments a WHERE a.customer_id=uid AND a.delta>0
+                AND a.created_at>=b.created_at) THEN ambiguous_manual:=ambiguous_manual+1; CONTINUE; END IF;
+              UPDATE customer_profiles SET credits=credits+1,updated_at=now() WHERE user_id=uid;
+              UPDATE bookings SET payment_method='sumup_credit_refunded',payment_status='paid',
+                 studio_cancelled_at=coalesce(studio_cancelled_at,mindbody_synced_at,now()) WHERE id=b.id;
+              UPDATE payment_orders SET status='paid',credited=true,updated_at=now() WHERE id=o.id;
+              INSERT INTO credit_adjustments(customer_id,actor_id,actor_email,actor_name,balance_before,balance_after,delta,reason,created_at)
+                VALUES(uid,0,'system@classypilates.de','Studio cancellation reconciliation',
+                before_credit,before_credit+1,1,'Verified studio cancellation: '||b.reference,now());
+              IF (SELECT credits FROM customer_profiles WHERE user_id=uid)<>before_credit+1 THEN RAISE EXCEPTION 'Balance readback failed'; END IF;
+              late_restored:=late_restored+1;
+            END LOOP;
+            RAISE NOTICE 'ADDITIONAL_RESTORED=%',late_restored;
+            RAISE NOTICE 'EXACT_MANUAL_CREDIT_ALREADY_PRESENT=%',manual_confirmed;
+            RAISE NOTICE 'GUEST_CREDIT_CLAIMABLE=%',guest_queued;
+            RAISE NOTICE 'AMBIGUOUS_MANUAL_ADJUSTMENT=%',ambiguous_manual;
+            RAISE NOTICE 'ORDER_REQUIRES_REVIEW=%',invalid_order;
+            RAISE NOTICE 'ACCOUNT_REQUIRES_REVIEW=%',unresolved_account;
+            RAISE NOTICE 'STUDIO_CANCELLATION_NOT_PROVEN=%',unproven;
+          END
+          $repair$;
+          SELECT 'UNPAID_OR_PENDING='||count(*) FROM bookings b JOIN classes c ON c.id=b.class_id
+          WHERE b.source='website' AND b.status='cancelled' AND c.status='cancelled'
+          AND b.payment_method='sumup' AND b.payment_status IN ('cancelled','failed','pending');
+          COMMIT;
+          SQL
