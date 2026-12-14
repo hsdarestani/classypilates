@@ -1,0 +1,76 @@
+name: Cancellation credit audit (encrypted, read-only)
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/audit-studio-cancellation-credits.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install SSH utility
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq sshpass
+      - name: Read local cancellation records and encrypt the result
+        env:
+          HOST: ${{ secrets.HOST }}
+          PASS: ${{ secrets.PASS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          export SSHPASS="$PASS"
+          cat >"$temp/cert.pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEOzCCAqOgAwIBAgIUWzBEgSNQ5kjH7wEl+vrbgqmV+SkwDQYJKoZIhvcNAQEL
+          BQAwLTErMCkGA1UEAwwiQ2xhc3N5IG9uZS10aW1lIGNhbmNlbGxhdGlvbiBhdWRp
+          dDAeFw0yNjEyMTQxODE1MzFaFw0yNjEyMTUxODE1MzFaMC0xKzApBgNVBAMMIkNs
+          YXNzeSBvbmUtdGltZSBjYW5jZWxsYXRpb24gYXVkaXQwggGiMA0GCSqGSIb3DQEB
+          AQUAA4IBjwAwggGKAoIBgQDJjBdtvKOdYDCEM9VFA7JWYAadc5bitT7lOQ9Vmw0R
+          NKbTKB+e4s8i7/JYlO7YBUCuQtlluLzalZfmaJ2TUeV5UM4ShABDFjj/v8IbajqI
+          DCy5U7pkbTVDbX8HdfVmz35TgypWzCy7qVZ6yshcceI/DtdvYQD/2Tcy/Kou1fQ+
+          DveKrXmuSuJIZ61VThXan7qbclw8Uw7sVtDsmAjaiZvQLkbUdIfJYh+RiGw17Roo
+          Gia25OAotLLaUE1OpLFUpfD7h5hvivsa2uw4ZpoeYBpnP4Uh+tLStaZT//xJhbG7
+          k9xjxIX6CdGwxBoDkpjLaDBAK9nV+FLwGWvj/5YdmnnnmNnCQKS9po6K19wdi7lI
+          IvhqLKsVwCT+L/PkM+bg6J53/VusVHS+G9p8u+W1Cd/hJdoQ4sCvH3Yqozd3+0UO
+          vQnh1TT/o5iVhRXGdMSKk6LWJ3l7BF2SIrHi2qMhg1fs5z0exd7pA/WYBG3jYuZd
+          hSyCa7fl/dPHiMkzuOJNFQ8CAwEAAaNTMFEwHQYDVR0OBBYEFP2XIPc2/beAvIgz
+          iJ8S3Q6shvcYMB8GA1UdIwQYMBaAFP2XIPc2/beAvIgziJ8S3Q6shvcYMA8GA1Ud
+          EwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGBAFftmN3dW2Ruh0Y0uhL/HaPb
+          dbreWnDMtCeUmq29VMgpZ6+P0D2PItwW8Rjow12/QxzCpWYnI2Y3jJAInPMl6IHV
+          fqIKzzaoSNqdPXabzEG3u/EqB6W03wb7uzQiU+h96O13uH8ApuVxt8xF7C4gkBie
+          g6RAEoUdgLaeJW+sCTulUWejnIJEl466VWDH3ePHwMU+HbGTBJL2fFoWnXk8DAab
+          WhyOdVHe6dq/4c40BHfh2081G7oBFEqJWrF6IaHN6iu8OHw4+cEkGg0qNVVEndVp
+          b7bh6IlpenYCWQIbXaDjf1LPiyOjpaL6WhpORiHuvqN6GEvB5pq6oRZJpKj3eMK1
+          5LvI9u1fx8HJIaGIXQ7HRfkH2XTpcReQTAkU3PF5PcVxY6pSertZDMx9Wq999Xbm
+          V3Bpz5GNZn2yvykNiTFcE0LqkaPvgwphlz8Lco+NYcodK4QT0GJT7j49Kg8IrZzc
+          13qM2cLqK8ml91iaFj/hYZPkILAcbQfMLTsM8fzGBw==
+          -----END CERTIFICATE-----
+          CERT
+          sshpass -e ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 root@"$HOST" 'cd /opt/classypilates && docker compose exec -T db sh -lc '\''psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At'\''' >"$temp/audit.txt" 2>"$temp/errors.txt" <<'SQL' || { echo "Read-only query failed"; exit 1; }
+          BEGIN READ ONLY;
+          SELECT json_build_object('type','candidate_counts','method',b.payment_method,'payment',b.payment_status,'count',count(*))
+          FROM bookings b JOIN classes c ON c.id=b.class_id
+          WHERE c.status='cancelled' AND b.status='cancelled' AND b.source='website'
+          AND b.payment_method IN ('sumup','sumup_refund_required','class_credit','class_credit_refunded','hour_pass','class_pack50')
+          GROUP BY b.payment_method,b.payment_status ORDER BY 1::text;
+          SELECT json_build_object('type','target_window','booking_id',b.id,'reference',b.reference,'email_hash',md5(lower(b.email)),
+          'class_id',c.id,'title',c.title,'studio',c.studio_id,'class_status',c.status,'booking_status',b.status,'source',b.source,
+          'method',b.payment_method,'payment',b.payment_status,'amount',b.amount_cents,'sync',b.mindbody_sync_status,
+          'order_status',(SELECT json_agg(json_build_object('status',o.status,'credited',o.credited,'amount',o.amount_cents,'provider',o.provider)) FROM payment_orders o WHERE o.booking_reference=b.reference),
+          'account_count',(SELECT count(*) FROM users u WHERE lower(u.email)=lower(b.email)),
+          'linked_account',EXISTS(SELECT 1 FROM customer_booking_links l WHERE l.booking_id=b.id),
+          'notifications',(SELECT count(*) FROM class_notifications n WHERE n.booking_id=b.id AND n.event_type='cancelled'))
+          FROM bookings b JOIN classes c ON c.id=b.class_id
+          WHERE c.starts_at >= TIMESTAMPTZ '2026-12-09 17:00:00+00' AND c.starts_at < TIMESTAMPTZ '2026-12-09 17:01:00+00'
+          AND c.status='cancelled' AND b.source='website';
+          ROLLBACK;
+          SQL
+          openssl cms -encrypt -binary -aes-256-cbc -in "$temp/audit.txt" -outform DER -out "$temp/audit.der" "$temp/cert.pem"
+          echo "ENCRYPTED_AUDIT_BEGIN"
+          base64 -w 0 "$temp/audit.der"
+          echo
+          echo "ENCRYPTED_AUDIT_END"
