@@ -1,0 +1,117 @@
+name: Verify live studio cancellation and reconcile proven historical credits
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/verify-studio-cancellation.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: classy-confirmed-cancellation-repair
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SSH utility
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq sshpass
+      - name: Verify the running API matches the checked-in cancellation code
+        env:
+          HOST: ${{ secrets.HOST }}
+          PASS: ${{ secrets.PASS }}
+        run: |
+          set -euo pipefail
+          export SSHPASS="$PASS"
+          for file in main.py feedback_app.py mindbody_sync.py runtime_app.py; do
+            expected="$(sha256sum "server/$file" | cut -d' ' -f1)"
+            actual="$(sshpass -e ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 root@"$HOST" "cd /opt/classypilates && docker compose exec -T api sha256sum /app/$file" | cut -d' ' -f1)"
+            test "$expected" = "$actual"
+            echo "LIVE_SOURCE_MATCH $file"
+          done
+          sshpass -e ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 root@"$HOST" 'cd /opt/classypilates && docker compose exec -T api python -m py_compile /app/main.py /app/feedback_app.py /app/mindbody_sync.py /app/runtime_app.py && curl -fsS --max-time 10 http://127.0.0.1:8787/api/health' | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true'
+          curl -fsS --max-time 20 https://classypilates.de/api/health | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true'
+          echo 'LIVE_HEALTH_AND_SYNTAX_OK'
+      - name: Reconcile only confirmed locally paid class cancellations
+        env:
+          HOST: ${{ secrets.HOST }}
+          PASS: ${{ secrets.PASS }}
+        run: |
+          set -euo pipefail
+          export SSHPASS="$PASS"
+          sshpass -e ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 root@"$HOST" 'cd /opt/classypilates && docker compose exec -T db sh -lc '\''psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At'\''' <<'SQL'
+          BEGIN;
+          SET LOCAL lock_timeout='10s';
+          -- Historical classes can have been cancelled after an individual booking
+          -- was cancelled. A shared exact provider lifecycle timestamp or the new
+          -- explicit studio marker is required; class status alone is not proof.
+          CREATE TEMP TABLE candidates ON COMMIT DROP AS
+          SELECT b.id AS booking_id,
+                 b.payment_method AS method, b.payment_status AS payment,
+                 CASE WHEN b.studio_cancelled_at IS NOT NULL OR
+                    (b.mindbody_sync_status='cancelled_remote' AND b.mindbody_synced_at IS NOT NULL
+                     AND b.mindbody_synced_at=c.mindbody_synced_at)
+                    THEN true ELSE false END AS studio_proven
+          FROM bookings b JOIN classes c ON c.id=b.class_id
+          WHERE b.source='website' AND b.status='cancelled' AND c.status='cancelled'
+            AND b.payment_method IN ('sumup','sumup_refund_required','class_credit','hour_pass','class_pack50');
+          SELECT 'BEFORE_CANDIDATES='||count(*) FROM candidates;
+          SELECT 'BEFORE_GROUP '||method||' '||payment||' studio_proven='||studio_proven||' count='||count(*)
+          FROM candidates GROUP BY method,payment,studio_proven ORDER BY method,payment,studio_proven;
+          DO $repair$
+          DECLARE
+            row_info record;
+            b bookings%ROWTYPE;
+            user_id_target integer;
+            before_credit integer;
+            repaired integer:=0;
+            skipped integer:=0;
+          BEGIN
+            FOR row_info IN SELECT * FROM candidates WHERE studio_proven AND method='sumup' AND payment='paid' ORDER BY booking_id LOOP
+              SELECT * INTO b FROM bookings WHERE id=row_info.booking_id FOR UPDATE;
+              IF b.payment_method<>'sumup' OR b.status<>'cancelled' OR b.payment_status<>'paid' OR b.amount_cents<=0 THEN
+                skipped:=skipped+1; CONTINUE;
+              END IF;
+              IF (SELECT count(*) FROM payment_orders o WHERE o.booking_reference=b.reference)<>1 OR
+                 NOT EXISTS(SELECT 1 FROM payment_orders o WHERE o.booking_reference=b.reference
+                 AND lower(o.email)=lower(b.email) AND o.provider='sumup' AND o.status='paid'
+                 AND o.credited IS TRUE AND o.amount_cents=b.amount_cents) THEN
+                skipped:=skipped+1; CONTINUE;
+              END IF;
+              SELECT u.id INTO user_id_target FROM customer_booking_links l JOIN users u ON u.id=l.user_id
+                 WHERE l.booking_id=b.id AND lower(u.email)=lower(b.email);
+              IF user_id_target IS NULL THEN skipped:=skipped+1; CONTINUE; END IF;
+              SELECT credits INTO before_credit FROM customer_profiles WHERE user_id=user_id_target FOR UPDATE;
+              IF NOT FOUND OR EXISTS(SELECT 1 FROM credit_adjustments a WHERE a.customer_id=user_id_target
+                 AND a.delta>0 AND a.created_at>=b.created_at) THEN
+                skipped:=skipped+1; CONTINUE;
+              END IF;
+              UPDATE customer_profiles SET credits=credits+1,updated_at=now() WHERE user_id=user_id_target;
+              UPDATE bookings SET payment_method='sumup_credit_refunded',
+                studio_cancelled_at=coalesce(studio_cancelled_at,mindbody_synced_at,now()) WHERE id=b.id;
+              INSERT INTO credit_adjustments(customer_id,actor_id,actor_email,actor_name,balance_before,balance_after,delta,reason,created_at)
+                VALUES(user_id_target,0,'system@classypilates.de','Studio cancellation reconciliation',
+                before_credit,before_credit+1,1,'Verified studio cancellation: '||b.reference,now());
+              IF (SELECT credits FROM customer_profiles WHERE user_id=user_id_target)<>before_credit+1 THEN
+                RAISE EXCEPTION 'Balance readback failed';
+              END IF;
+              repaired:=repaired+1;
+            END LOOP;
+            RAISE NOTICE 'HISTORICAL_CREDITS_RESTORED=%',repaired;
+            RAISE NOTICE 'PROVEN_SUMUP_REQUIRING_MANUAL_REVIEW=%',skipped;
+          END
+          $repair$;
+          SELECT 'REMAINING_GROUP '||b.payment_method||' '||b.payment_status||' studio_proven='||a.studio_proven||' count='||count(*)
+          FROM candidates a JOIN bookings b ON b.id=a.booking_id
+          WHERE b.payment_method NOT LIKE '%refunded'
+          GROUP BY b.payment_method,b.payment_status,a.studio_proven
+          ORDER BY b.payment_method,b.payment_status,a.studio_proven;
+          SELECT 'CONFIRMED_INCIDENT_REFUNDED='||count(*)
+          FROM bookings b JOIN classes c ON c.id=b.class_id
+          WHERE c.studio_id='sachsen' AND c.title='Sachsenhausen - Reformer (intense)'
+          AND c.starts_at=TIMESTAMPTZ '2026-12-09 17:00:00+00'
+          AND b.source='website' AND b.payment_method='sumup_credit_refunded'
+          AND b.status='cancelled';
+          COMMIT;
+          SQL
