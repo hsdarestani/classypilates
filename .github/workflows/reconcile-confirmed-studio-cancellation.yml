@@ -1,0 +1,93 @@
+name: Reconcile confirmed studio cancellation credit
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/reconcile-confirmed-studio-cancellation.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: classy-confirmed-cancellation-repair
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install SSH utility
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq sshpass
+      - name: Restore one verified missing credit and verify live health
+        env:
+          HOST: ${{ secrets.HOST }}
+          PASS: ${{ secrets.PASS }}
+        run: |
+          set -euo pipefail
+          export SSHPASS="$PASS"
+          sshpass -e ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 root@"$HOST" 'cd /opt/classypilates && docker compose exec -T db sh -lc '\''psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At'\''' <<'SQL'
+          BEGIN;
+          SET LOCAL lock_timeout = '10s';
+          DO $repair$
+          DECLARE
+            target bookings%ROWTYPE;
+            target_user integer;
+            prior_balance integer;
+            affected integer;
+          BEGIN
+            -- This confirmed studio incident had exactly one website booking.
+            -- Match the public class slot only; do not put any customer identifier in Git.
+            IF (SELECT count(*) FROM bookings b JOIN classes c ON c.id=b.class_id
+                WHERE c.studio_id='sachsen'
+                AND c.title='Sachsenhausen - Reformer (intense)'
+                AND c.starts_at=TIMESTAMPTZ '2026-12-09 17:00:00+00'
+                AND c.status='cancelled' AND b.source='website') <> 1 THEN
+              RAISE EXCEPTION 'Unexpected incident scope; no credit changed';
+            END IF;
+            SELECT b.* INTO STRICT target FROM bookings b JOIN classes c ON c.id=b.class_id
+            WHERE c.studio_id='sachsen'
+            AND c.title='Sachsenhausen - Reformer (intense)'
+            AND c.starts_at=TIMESTAMPTZ '2026-12-09 17:00:00+00'
+            AND c.status='cancelled' AND b.source='website' FOR UPDATE OF b;
+            IF target.status <> 'cancelled' THEN
+              RAISE EXCEPTION 'Reservation is not cancelled';
+            END IF;
+            IF target.payment_method='sumup_credit_refunded' THEN
+              RAISE NOTICE 'CREDIT_ALREADY_RESTORED';
+              RETURN;
+            END IF;
+            IF target.payment_method <> 'sumup' OR target.payment_status <> 'paid'
+              OR target.amount_cents <> 2800 OR target.mindbody_sync_status <> 'cancelled_remote' THEN
+              RAISE EXCEPTION 'Unexpected booking payment or cancellation state';
+            END IF;
+            IF (SELECT count(*) FROM payment_orders o WHERE o.booking_reference=target.reference
+                AND lower(o.email)=lower(target.email) AND o.provider='sumup'
+                AND o.status='paid' AND o.amount_cents=target.amount_cents
+                AND o.credited IS TRUE) <> 1 THEN
+              RAISE EXCEPTION 'Confirmed matching payment not unique';
+            END IF;
+            SELECT u.id INTO STRICT target_user
+            FROM customer_booking_links l JOIN users u ON u.id=l.user_id
+            WHERE l.booking_id=target.id AND lower(u.email)=lower(target.email);
+            SELECT credits INTO STRICT prior_balance FROM customer_profiles
+            WHERE user_id=target_user FOR UPDATE;
+            IF EXISTS (SELECT 1 FROM credit_adjustments a WHERE a.customer_id=target_user
+                AND a.delta>0 AND a.created_at>=target.created_at) THEN
+              RAISE EXCEPTION 'Positive manual adjustment exists; review to avoid duplicate credit';
+            END IF;
+            UPDATE customer_profiles SET credits=credits+1, updated_at=now()
+              WHERE user_id=target_user;
+            GET DIAGNOSTICS affected=ROW_COUNT;
+            IF affected<>1 THEN RAISE EXCEPTION 'Profile write was not unique'; END IF;
+            UPDATE bookings SET payment_method='sumup_credit_refunded',
+              studio_cancelled_at=coalesce(studio_cancelled_at,mindbody_synced_at,now())
+            WHERE id=target.id AND payment_method='sumup';
+            GET DIAGNOSTICS affected=ROW_COUNT;
+            IF affected<>1 THEN RAISE EXCEPTION 'Booking write was not unique'; END IF;
+            IF (SELECT credits FROM customer_profiles WHERE user_id=target_user) <> prior_balance+1
+              THEN RAISE EXCEPTION 'Credit readback failed'; END IF;
+            RAISE NOTICE 'CREDIT_RESTORED_AND_VERIFIED=1';
+          END
+          $repair$;
+          COMMIT;
+          SQL
+          curl -fsS --max-time 20 https://classypilates.de/api/health | grep -q '"ok":true'
+          echo 'PUBLIC_HEALTH_OK'
