@@ -425,6 +425,21 @@ def _sync_sumup_order(checkout: dict, db: Session, background_tasks: Optional[Ba
                 booking.status != "reserved"
                 or booking.mindbody_sync_status in {"cancelled", "cancelled_remote", "cancel_failed"}
             )
+            if booking_cancelled and (booking.studio_cancelled_at or booking.payment_method == "sumup_credit_refunded"):
+                # A verified late/repeated payment must neither reactivate a cancelled
+                # class nor erase an already issued credit. Guests can claim on signup.
+                booking.status = "cancelled"
+                booking.payment_status = "paid"
+                if booking.payment_method != "sumup_credit_refunded":
+                    booking.payment_method = "sumup"
+                    core.credit_refund_for_cancelled_booking(booking, db)
+                order.status = "paid"
+                order.credited = True  # Never treat this booking order as a shop pack.
+                if order.mindbody_sale_status not in {"synced", "manual_review"}:
+                    order.mindbody_sale_status = "skipped_cancelled"
+                    order.mindbody_sale_error = "booking_not_reserved"
+                db.commit()
+                return order
             if booking_cancelled:
                 order.status = "paid_cancelled"
                 booking.payment_status = "paid_cancelled"
@@ -493,7 +508,7 @@ def _sync_sumup_order(checkout: dict, db: Session, background_tasks: Optional[Ba
         order.status = "failed" if status == "FAILED" else "cancelled"
         if order.booking_reference:
             booking = db.scalar(select(core.Booking).where(core.Booking.reference == order.booking_reference).with_for_update())
-            if booking and booking.payment_status != "paid":
+            if booking and booking.payment_status not in {"paid", "paid_cancelled"} and not booking.payment_method.endswith("_refunded"):
                 booking.payment_status = "failed" if status == "FAILED" else "cancelled"
                 booking.payment_method = "sumup"
                 booking.status = "cancelled"
@@ -1134,27 +1149,14 @@ def delete_class_v2(class_id: int, background_tasks: BackgroundTasks, user: core
             raise HTTPException(503, "mindbody_class_cancellation_unavailable") from exc
     c.status = "cancelled"
     refunded = set()
-    bookings = db.scalars(select(core.Booking).where(core.Booking.class_id == c.id, core.Booking.status == "reserved")).all()
+    bookings = db.scalars(select(core.Booking).where(core.Booking.class_id == c.id, core.Booking.status == "reserved").order_by(core.Booking.id).with_for_update()).all()
     for booking in bookings:
-        booking.status = "cancelled"
+        if core.cancel_booking_for_studio(booking, db):
+            refunded.add(booking.id)
         if c.mindbody_class_id:
             booking.mindbody_sync_status = "cancelled"
             booking.mindbody_sync_error = ""
             booking.mindbody_synced_at = datetime.now(timezone.utc)
-        if booking.payment_method == "hour_pass":
-            refund_hour_minutes(booking, db)
-            refunded.add(booking.id)
-        if booking.payment_method == "class_pack50":
-            refund_class_pack_credit(booking, db)
-            refunded.add(booking.id)
-        if booking.payment_method == "class_credit":
-            link = db.scalar(select(core.CustomerBookingLink).where(core.CustomerBookingLink.booking_id == booking.id))
-            if link:
-                profile = db.get(core.CustomerProfile, link.user_id)
-                if profile:
-                    profile.credits += 1
-                    refunded.add(booking.id)
-            booking.payment_method = "class_credit_refunded"
     db.flush()
     after = _session_snapshot(c)
     queued = _queue_class_notifications(db, c, "cancelled", before, after, [], background_tasks, refunded)

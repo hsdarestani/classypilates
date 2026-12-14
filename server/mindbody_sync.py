@@ -3281,20 +3281,13 @@ def _apply_remote_class_cancellation(
         select(core.Booking).where(
             core.Booking.class_id == klass.id,
             core.Booking.status == "reserved",
-        )
+        ).order_by(core.Booking.id).with_for_update()
     ).all()
     for booking in rows:
-        booking.status = "cancelled"
+        core.cancel_booking_for_studio(booking, db, now)
         booking.mindbody_sync_status = "cancelled_remote"
         booking.mindbody_sync_error = ""
         booking.mindbody_synced_at = now
-
-        if booking.payment_method == "class_credit":
-            link = db.get(core.CustomerBookingLink, booking.id)
-            profile = db.get(core.CustomerProfile, link.user_id) if link else None
-            if profile:
-                profile.credits += 1
-            booking.payment_method = "class_credit_refunded"
 
         if booking.email and not booking.email.endswith("@private.invalid"):
             try:

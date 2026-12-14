@@ -130,7 +130,7 @@ def booking_email_data(booking: "Booking") -> tuple[str, str, str, list[str]]:
 def cancellation_email_data(booking: "Booking") -> tuple[str, str, str, list[str]]:
     starts = as_utc(booking.klass.starts_at).astimezone(ZoneInfo("Europe/Berlin"))
     if booking.payment_method == "sumup_credit_refunded":
-        credits = CREDIT_VALUE_BY_PRICE.get(int(booking.amount_cents or 0), 1)
+        credits = 1 if booking.studio_cancelled_at else CREDIT_VALUE_BY_PRICE.get(int(booking.amount_cents or 0), 1)
         credit_text = (
             f"Für deine bestätigte SumUp Zahlung wurden deinem Classy Konto {credits} Class Credits gutgeschrieben."
             if credits != 1
@@ -142,6 +142,8 @@ def cancellation_email_data(booking: "Booking") -> tuple[str, str, str, list[str
         credit_text = "Die verwendeten Kursminuten wurden deinem Stundenpaket gutgeschrieben. Das ursprüngliche Ablaufdatum bleibt bestehen."
     elif booking.payment_method == "class_pack50_refunded":
         credit_text = "Ein Kurs wurde deinem 50 Kurse Paket gutgeschrieben. Das ursprüngliche Ablaufdatum bleibt bestehen."
+    elif booking.studio_cancelled_at and booking.payment_method == "sumup" and booking.payment_status == "paid":
+        credit_text = "Dein Class Credit wird deinem Kundenkonto gutgeschrieben. Falls du noch kein Konto hast, registriere dich mit der E-Mail-Adresse deiner Buchung."
     else:
         credit_text = "Die Stornierung wurde erfolgreich bestätigt."
     return (
@@ -279,6 +281,7 @@ class Booking(Base):
     mindbody_sync_error: Mapped[str] = mapped_column(Text, default="")
     mindbody_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    studio_cancelled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     klass: Mapped[ClassSession] = relationship()
 
 class CustomerBookingLink(Base):
@@ -417,6 +420,7 @@ def migrate_schema():
         "mindbody_sync_status": "VARCHAR(30) NOT NULL DEFAULT 'pending'",
         "mindbody_sync_error": "TEXT NOT NULL DEFAULT ''",
         "mindbody_synced_at": timestamp_type,
+        "studio_cancelled_at": timestamp_type,
     }
     with engine.begin() as connection:
         for name, sql_type in booking_additions.items():
@@ -986,6 +990,17 @@ def register(data: RegisterIn, response: Response, background_tasks: BackgroundT
         profile.credits += sum(order.credits for order in paid_orders)
         for order in paid_orders:
             order.credited = True
+    db.flush()
+    # Paid guest bookings cancelled by the studio remain claimable on registration.
+    pending_studio_refunds = db.scalars(select(Booking).where(
+        func.lower(Booking.email) == email,
+        Booking.status == "cancelled",
+        Booking.studio_cancelled_at.is_not(None),
+        Booking.payment_method == "sumup",
+        Booking.payment_status == "paid",
+    ).order_by(Booking.id).with_for_update()).all()
+    for booking in pending_studio_refunds:
+        credit_refund_for_cancelled_booking(booking, db, user.id)
     db.commit(); db.refresh(user)
     token = make_token(user)
     response.set_cookie("cp_session", token, max_age=JWT_TTL_HOURS * 3600, httponly=True, secure=True, samesite="lax", path="/")
@@ -1117,7 +1132,7 @@ def credit_refund_for_cancelled_booking(booking: "Booking", db: Session, user_id
         credits = 1
         refunded_method = "class_credit_refunded"
     elif method == "sumup" and booking.payment_status == "paid":
-        credits = int(CREDIT_VALUE_BY_PRICE.get(int(booking.amount_cents or 0), 0))
+        credits = (1 if int(booking.amount_cents or 0) > 0 else 0) if booking.studio_cancelled_at else int(CREDIT_VALUE_BY_PRICE.get(int(booking.amount_cents or 0), 0))
         if credits:
             refunded_method = "sumup_credit_refunded"
 
@@ -1152,6 +1167,22 @@ def credit_refund_for_cancelled_booking(booking: "Booking", db: Session, user_id
     profile.credits += credits
     booking.payment_method = refunded_method
     return credits
+
+
+def cancel_booking_for_studio(booking: "Booking", db: Session, now: Optional[datetime] = None) -> bool:
+    """Cancel an active reservation and restore its entitlement, without the customer cutoff.
+
+    Callers must lock the booking row. The persisted marker distinguishes a studio
+    cancellation from a customer cancellation and allows delayed paid guest claims.
+    Mindbody-only entitlements remain owned by Mindbody; never mint local credits for them.
+    """
+    if booking.status != "reserved":
+        return False
+    booking.status = "cancelled"
+    booking.studio_cancelled_at = now or datetime.now(timezone.utc)
+    before = booking.payment_method
+    credit_refund_for_cancelled_booking(booking, db)
+    return booking.payment_method != before and booking.payment_method.endswith("_refunded")
 
 
 @app.delete("/api/customer/bookings/{reference}")

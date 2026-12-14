@@ -265,17 +265,22 @@ def _reconcile_remote_website_cancellations() -> int:
                 if still_active:
                     continue
 
+                # A missing visit is not itself proof the studio cancelled the class.
+                # Re-read under lock to avoid racing a customer cancellation or callback.
+                booking = db.scalar(select(core.Booking).where(core.Booking.id == booking.id).with_for_update().execution_options(populate_existing=True))
+                if not booking or booking.status != "reserved":
+                    continue
                 was_paid = booking.payment_status == "paid"
-                booking.status = "cancelled"
+                studio_cancelled = booking.klass.status == "cancelled"
+                if studio_cancelled:
+                    core.cancel_booking_for_studio(booking, db, now)
+                else:
+                    booking.status = "cancelled"
                 booking.mindbody_sync_status = "cancelled_remote"
                 booking.mindbody_sync_error = ""
                 booking.mindbody_synced_at = now
-                if booking.payment_method == "class_credit":
-                    link = db.get(core.CustomerBookingLink, booking.id)
-                    profile = db.get(core.CustomerProfile, link.user_id) if link else None
-                    if profile:
-                        profile.credits += 1
-                    booking.payment_method = "class_credit_refunded"
+                if not studio_cancelled and booking.payment_method == "class_credit":
+                    core.credit_refund_for_cancelled_booking(booking, db)
 
                 # A pending SumUp checkout must not remain payable after Mindbody
                 # removed its seat. Deactivate it immediately when possible. If
